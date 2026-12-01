@@ -3974,8 +3974,18 @@ static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
             }
             ps[size] = saved;
             if (update_json) {
-                if (ml->lp_full_map_owed && cJSON_GetObjectItem(update_json, "Peers")) {
-                    ml->lp_full_map_owed = false;   /* the full map arrived and fits */
+                if (ml->lp_full_map_owed) {
+                    /* Did the full map arrive (and fit)? Without PSRAM the
+                     * Peers array is not in the cJSON root - it is walked
+                     * from the text - so look for the member there. */
+                    bool full_map;
+                    if (small_ram) {
+                        ml_json_slice pv;
+                        full_map = s_map_text && map_find_member(s_map_text, s_map_text_len, "Peers", &pv) && pv.begin != NULL;
+                    } else {
+                        full_map = cJSON_GetObjectItem(update_json, "Peers") != NULL;
+                    }
+                    if (full_map) ml->lp_full_map_owed = false;
                 }
                 apply_long_poll_map(ml, update_json);
                 cJSON_Delete(update_json);
@@ -4151,6 +4161,7 @@ void ml_coord_task(void *arg) {
             {
                 bool lp_started = false;
                 int fp_rc;
+                ml->lp_full_map_owed = false;   /* per session: only the skip below sets it */
                 if (ml_small_ram() && ml->connected_at_ms != 0 && ml->vpn_ip != 0 && ml->peer_count > 0) {
                     /* #90: a control-plane reconnect on a chip without PSRAM.
                      * The first fetch of this run was taken with the heap
@@ -4200,6 +4211,7 @@ void ml_coord_task(void *arg) {
                         /* Not fatal: poll_map_update may still pick up
                          * (small) updates from the stream. */
                         ESP_LOGW(TAG, "No initial netmap on the long-poll stream yet");
+                        s_alloc_failed = false;   /* the session goes on: not an out-of-memory end */
                     }
                 }
 
