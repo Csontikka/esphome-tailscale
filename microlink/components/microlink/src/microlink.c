@@ -207,6 +207,11 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->derp_region_default = ml->config.preferred_derp_region
                               ? ml->config.preferred_derp_region
                               : ML_DERP_REGION;
+    /* A configured region is the home region from the start. Left at 0 it was
+     * seeded from the control plane's echo of the PreferredDERP an earlier
+     * boot had sent (Node.HomeDERP), so a newly configured region never took
+     * effect on a node that had already registered with another one. */
+    if (ml->config.preferred_derp_region) ml->derp_home_region = ml->config.preferred_derp_region;
 
     ml->state = ML_STATE_IDLE;
     ml->register_user_id = -1;        /* "no RegisterResponse yet" */

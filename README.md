@@ -421,6 +421,7 @@ tailscale:
   max_peers: 16                          # optional, default 16, range 1–64
   login_server: ""                       # optional, empty → Tailscale SaaS; set for Headscale / self-hosted
   netcheck_override: false               # optional, default false — pick the DERP region by measured latency
+  derp_region: 18                        # optional — set the home DERP region yourself (18 = Paris)
   netmap_buffer_kb: 128                  # optional — shrink the netmap buffers on a small-PSRAM board
 ```
 
@@ -433,6 +434,7 @@ tailscale:
 | `disable_telemetry` | `false` | Set to `true` to turn off the anonymous telemetry (see [Telemetry](#telemetry)). |
 | `netcheck_override` | `false` | Measure the round-trip time to every DERP region and use the fastest one as the node's home relay, instead of the region the control plane reports. See *Picking the DERP region* below before enabling. |
 | `netcheck_override_threshold` | `50ms` | Only switch when the measured region is at least this much faster than the current one. Ignored unless `netcheck_override` is `true`. Prevents flapping between regions with near-identical latency. |
+| `derp_region` | *(unset → 4, Frankfurt)* | Home DERP region ID, set explicitly, for example `18` for Paris. Use the region your other devices are on. Cannot be combined with `netcheck_override`. See *Picking the DERP region* below. |
 | `netmap_buffer_kb` | *(unset → 512)* | Size in KB of the PSRAM buffer used to fetch the netmap (and, afterwards, of the long-poll accumulator); the fetch needs one contiguous block of this size. The 512 KB default is sized for 300+ peer tailnets. On a 2 MB-PSRAM board, or one sharing PSRAM with a display/audio component, that allocation can fail and the device never gets past registration — set `128` (ample below ~50 peers). Range 64–2048. Leave unset unless you need it. Without PSRAM (experimental mode) nothing is pre-allocated; the value is only the upper limit for the tailnet map and defaults to 64 on chips that cannot have PSRAM. |
 | `derp_tls_verify` | `true` | Verify the DERP relay's TLS certificate against the ESP-IDF certificate bundle, as the reference client does. Tailscale's relays and a Headscale relay behind a public CA (Let's Encrypt) pass; set it to `false` only for a self-hosted relay with a private CA (a failed check says so in the log). The control plane is always verified; the relay connection is authenticated by the node key either way, so this closes the TLS layer itself. |
 
@@ -677,7 +679,19 @@ Direct UDP can still work through CGNAT for peers with publicly reachable endpoi
 
 Every node tells the control plane which DERP region is its *home relay* — the one other peers dial when they cannot reach it directly. This component reports the region the control plane last gave it, and the built-in fallback is region 4 (Frankfurt). For a device in Europe that is fine. For a device far from it, every relayed connection crosses a continent: measurements from a board in Australia showed ~700–900 ms to Frankfurt where Sydney answered in ~50 ms, and an OTA update over the relay took **498 s instead of 26 s**.
 
-Setting `netcheck_override: true` makes the device measure the round-trip time to every region in the tailnet's DERP map and adopt the fastest one as its home relay:
+There are two ways to change it.
+
+**Set the region yourself** with `derp_region`. This is the right choice when you know which region your other devices use, and the only reliable one when two regions are almost equally close (Paris and Frankfurt from France, for example):
+
+```yaml
+tailscale:
+  auth_key: !secret tailscale_auth_key
+  derp_region: 18   # Paris
+```
+
+The number is the region ID from the tailnet's DERP map: `tailscale netcheck` on another device names the region that device uses, and `tailscale debug derp-map` (or <https://login.tailscale.com/derpmap/default>) has the ID that belongs to the name. It is worth matching your other devices and not only picking the nearest region: a device whose home region differs from a peer's has to open a second relay connection to reach that peer, which costs one more TLS handshake at startup. If the region is not in the tailnet's DERP map (a typo, or self-hosted Headscale with only its embedded region), the device logs a warning and uses a region the map does have.
+
+**Let the device measure** with `netcheck_override`. Setting `netcheck_override: true` makes the device measure the round-trip time to every region in the tailnet's DERP map and adopt the fastest one as its home relay:
 
 ```yaml
 tailscale:
@@ -685,6 +699,8 @@ tailscale:
   netcheck_override: true
   netcheck_override_threshold: 50ms   # only switch if it's at least this much faster
 ```
+
+The two options contradict each other, so a configuration with both is rejected.
 
 It is off by default because a home-region change has to be announced to every peer before it takes effect, so switching is disruptive, and on a device already near the default region there is nothing to gain. Turn it on when the device is far from Frankfurt and relays (rather than connects directly) to its peers — a device that always has direct paths never uses its home relay at all.
 
