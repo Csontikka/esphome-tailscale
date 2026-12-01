@@ -85,6 +85,19 @@ static uint32_t resolve_v4(const char *hostname) {
  * leaked on purpose (~650 KB of PSRAM and ~7 KB of internal RAM for every
  * reconnect landing within half a minute of the previous connect). Every loop
  * below checks this instead. */
+/* Whether a region may become the home region: the control plane has not
+ * marked it "Avoid" (use it only to reach a peer that lives there) and it has
+ * a node that relays. Picking a STUN-only region sent the relay connection to
+ * the first usable region in the map instead, and the next map picked the
+ * STUN-only one again: a relay reconnect with every map. */
+static bool region_can_be_home(const ml_derp_region_t *r) {
+    if (r->avoid) return false;
+    for (int j = 0; j < r->node_count; j++) {
+        if (r->nodes[j].hostname[0] && !r->nodes[j].stun_only) return true;
+    }
+    return false;
+}
+
 static inline bool netcheck_stop_requested(microlink_t *ml) {
     return ml->events && (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST);
 }
@@ -338,14 +351,16 @@ uint16_t ml_netcheck_pick_best_derp(microlink_t *ml) {
     for (int i = 0; i < ML_MAX_DERP_REGIONS; i++) ml->derp_rtt_ms[i] = 0;
     for (int i = 0; i < probe_count; i++) {
         if (!probes[i].got_response) continue;
-        if (probes[i].rtt_us < best_rtt) {
-            best_rtt = probes[i].rtt_us;
-            best_region = probes[i].region_id;
-        }
         for (int r = 0; r < ml->derp_region_count; r++) {
             if (ml->derp_regions[r].region_id == probes[i].region_id) {
+                /* 0 means "no answer": a relay on the same LAN answers in
+                 * under a millisecond and still has to count as measured. */
                 uint32_t ms = probes[i].rtt_us / 1000;
-                ml->derp_rtt_ms[r] = ms > 0xFFFF ? 0xFFFF : (uint16_t)ms;
+                ml->derp_rtt_ms[r] = ms > 0xFFFF ? 0xFFFF : (ms == 0 ? 1 : (uint16_t)ms);
+                if (probes[i].rtt_us < best_rtt && region_can_be_home(&ml->derp_regions[r])) {
+                    best_rtt = probes[i].rtt_us;
+                    best_region = probes[i].region_id;
+                }
                 break;
             }
         }

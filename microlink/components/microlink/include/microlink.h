@@ -76,7 +76,9 @@ typedef struct {
      *   netcheck_override_enabled = true → the first measurement of a run
      *     picks the fastest region; later ones leave the region in use only
      *     for one that is at least netcheck_override_threshold_ms AND a
-     *     third faster (the reference client's rule, there with 10 ms). */
+     *     third faster (the reference client's rule, there with 10 ms).
+     *     Together with preferred_derp_region the first measurement
+     *     replaces the configured region as well. */
     bool netcheck_override_enabled;
     uint32_t netcheck_override_threshold_ms;
 
