@@ -757,7 +757,8 @@ uint64_t microlink_get_ctrl_last_rx_ms(const microlink_t *ml) {
 }
 
 uint8_t microlink_get_ctrl_nomem_streak(const microlink_t *ml) {
-    return (ml && ml->connected_at_ms != 0) ? ml->ctrl_nomem_streak : 0;
+    if (!ml || heap_caps_get_total_size(MALLOC_CAP_SPIRAM) != 0) return 0;
+    return ml->ctrl_nomem_streak;
 }
 
 void microlink_get_task_states(const microlink_t *ml, microlink_task_states_t *out) {

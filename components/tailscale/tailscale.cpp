@@ -340,6 +340,7 @@ void TailscaleComponent::loop() {
   // saved, but only a new instance registers with it.
   if (this->ml_ != nullptr && microlink_restart_requested(this->ml_)) {
     ESP_LOGW(TAG, "Node key replaced - restarting the VPN instance");
+    this->reconnect_phase_ = RECONNECT_IDLE;  // a pending rebind is moot: the instance is replaced
     this->connection_count_ = 0;
     this->microlink_start_ms_ = 0;
     this->registration_failed_logged_ = false;
@@ -478,6 +479,18 @@ void TailscaleComponent::loop() {
     this->detach_and_stop_instance_();
     this->reconnect_phase_ = RECONNECT_FULL;
     this->reconnect_start_ms_ = millis();
+  }
+
+  // While there is no instance (the old one is still stopping, the network is
+  // down, the start is backing off, the user switched the VPN off) the ladder
+  // must not run its clock: the full-restart time is for the new instance to
+  // connect, and a rebind has nothing left to wait for.
+  if (this->reconnect_phase_ != RECONNECT_IDLE && this->ml_ == nullptr) {
+    if (this->reconnect_phase_ == RECONNECT_FULL && this->tailscale_user_enabled_) {
+      this->reconnect_start_ms_ = millis();
+    } else {
+      this->reconnect_phase_ = RECONNECT_IDLE;
+    }
   }
 
   // Reconnect state machine
