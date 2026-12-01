@@ -832,7 +832,7 @@ uint16_t ml_netcheck_pick_best_derp(microlink_t *ml);
 static inline bool ml_netcheck_keep_current(uint16_t cur_rtt_ms, uint16_t best_rtt_ms,
                                             bool cur_reachable, uint32_t min_gain_ms) {
     if (!cur_reachable) return false;
-    if ((int32_t)cur_rtt_ms - (int32_t)best_rtt_ms < (int32_t)min_gain_ms) return true;
+    if ((int64_t)cur_rtt_ms - (int64_t)best_rtt_ms < (int64_t)min_gain_ms) return true;
     if ((uint32_t)best_rtt_ms * 3 > (uint32_t)cur_rtt_ms * 2) return true;
     return false;
 }

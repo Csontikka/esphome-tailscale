@@ -2432,9 +2432,10 @@ static bool derp_map_finish(microlink_t *ml) {
         } else if (measured > 0 && measured != cur) {
             /* Look up RTTs from ml->derp_rtt_ms (aligned with derp_regions[]). */
             uint16_t measured_rtt = 0, cur_rtt = 0;
+            bool cur_in_map = false;
             for (int r = 0; r < ml->derp_region_count; r++) {
                 if (ml->derp_regions[r].region_id == measured) measured_rtt = ml->derp_rtt_ms[r];
-                if (ml->derp_regions[r].region_id == cur) cur_rtt = ml->derp_rtt_ms[r];
+                if (ml->derp_regions[r].region_id == cur) { cur_rtt = ml->derp_rtt_ms[r]; cur_in_map = true; }
             }
             /* The rule of the reference client (net/netcheck,
              * addReportHistoryAndSetPreferredDERP). The first pick takes the
@@ -2443,7 +2444,10 @@ static bool derp_map_finish(microlink_t *ml) {
              * run chose. After that the region in use is sticky, see
              * ml_netcheck_keep_current(). */
             bool first_pick = !ml->netcheck_home_picked;
-            bool cur_reachable = cur_rtt > 0 || ml->derp.connected;
+            /* A region the control plane has dropped from the map is gone even
+             * while the old relay connection is still open: peers can no longer
+             * look it up, so it must not hold the home region. */
+            bool cur_reachable = cur_in_map && (cur_rtt > 0 || ml->derp.connected);
             uint32_t min_gain = ml->config.netcheck_override_threshold_ms;
             if (first_pick || !ml_netcheck_keep_current(cur_rtt, measured_rtt, cur_reachable, min_gain)) {
                 if (first_pick) {
