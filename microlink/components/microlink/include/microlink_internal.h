@@ -654,10 +654,12 @@ struct microlink_s {
     uint16_t netcheck_best;
     bool netcheck_home_picked;     /* netcheck override has chosen the home region in this run (the first pick is not sticky) */
 
-    /* ml_get_time_ms() value when state transitioned to CONNECTED. 0 means
-     * not currently connected. Used for the GUI tailnet uptime row. */
+    /* ml_get_time_ms() value when state last transitioned to CONNECTED. 0 means
+     * this instance has never been connected; it is NOT cleared when the
+     * control connection drops (#90 relies on that: "a map of this run is
+     * held"). Used for the GUI tailnet uptime row. */
     uint64_t connected_at_ms;
-    uint8_t ctrl_nomem_streak;     /* consecutive netmap fetches that failed because a receive buffer could not be allocated (#90) */
+    uint8_t ctrl_nomem_streak;     /* consecutive control sessions that ended because a receive buffer could not be allocated (#90) */
 
     /* ml_get_time_ms() captured at the top of the DERP I/O task's most
      * recent loop iteration. A frozen value means that task is wedged in

@@ -51,11 +51,13 @@ static const char *TAG = "ml_coord";
  * Kept under ~200 characters: ESPHome truncates log lines from non-main
  * tasks at 255 characters (task_log_buffer MAX_TEXT_SIZE), and this one is
  * logged from the coord task. */
-static bool s_alloc_failed;   /* set by log_alloc_failure(); the coord task clears it before a fetch */
+/* A receive buffer could not be allocated and the control session has to be
+ * dropped because of it. Set and read on the coord task only; COORD_RECONNECTING
+ * turns it into ml->ctrl_nomem_streak (#90). */
+static bool s_alloc_failed;
 
 static void log_alloc_failure(const char *what, size_t size)
 {
-    s_alloc_failed = true;
     if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) {
         /* No PSRAM: there is no buffer size to lower and no PSRAM to free. */
         ESP_LOGE(TAG, "%s: cannot allocate %u KB - internal free %u KB (largest block %u KB). "
@@ -784,6 +786,7 @@ static int noise_recv_into(microlink_t *ml, ml_noise_state_t *noise,
         uint8_t *next = ml_realloc_prefer_psram(*buf, want);
         if (!next) {
             log_alloc_failure("control-plane receive buffer", want);
+            s_alloc_failed = true;
             return ML_NOISE_RECV_DESYNC;
         }
         *buf = next;
@@ -793,6 +796,7 @@ static int noise_recv_into(microlink_t *ml, ml_noise_state_t *noise,
     uint8_t *ciphertext = ml_psram_malloc(ct_len);
     if (!ciphertext) {
         log_alloc_failure("Noise ciphertext buffer", ct_len);
+        s_alloc_failed = true;
         return ML_NOISE_RECV_DESYNC;
     }
 
@@ -2825,6 +2829,7 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
         h2_recv = ml_psram_malloc(ML_H2_BUFFER_SIZE);
         if (!h2_recv) {
             log_alloc_failure("MapResponse HTTP/2 receive buffer", ML_H2_BUFFER_SIZE);
+            s_alloc_failed = true;
             return -1;
         }
         h2_cap = ML_H2_BUFFER_SIZE;
@@ -4134,7 +4139,6 @@ void ml_coord_task(void *arg) {
             ESP_LOGI(TAG, "Fetching peers...");
             {
                 bool lp_started = false;
-                s_alloc_failed = false;
                 int fp_rc;
                 if (ml_small_ram() && ml->connected_at_ms != 0 && ml->vpn_ip != 0 && ml->peer_count > 0) {
                     /* #90: a control-plane reconnect on a chip without PSRAM.
@@ -4153,15 +4157,6 @@ void ml_coord_task(void *arg) {
                     fp_rc = do_map_exchange(ml, &noise, true);
                 }
                 if (fp_rc < 0) {
-                    /* #90: a fetch that fails for lack of memory fails the same
-                     * way on every retry - the heap does not get less fragmented
-                     * by waiting. Count them so the owner can restart the whole
-                     * stack, which fetches the map with a free heap as boot does. */
-                    if (s_alloc_failed) {
-                        if (ml->ctrl_nomem_streak < 255) ml->ctrl_nomem_streak++;
-                    } else {
-                        ml->ctrl_nomem_streak = 0;
-                    }
                     ESP_LOGW(TAG, "MapRequest failed, will retry");
                     ml_conn_close(ml);
                     state = COORD_RECONNECTING;
@@ -4261,7 +4256,6 @@ void ml_coord_task(void *arg) {
 
             state = COORD_LONG_POLL;
             ml->state = ML_STATE_CONNECTED;
-            ml->ctrl_nomem_streak = 0;
             ml->connected_at_ms = ml_get_time_ms();
             reconnect_attempts = 0;
             last_activity_ms = ml->connected_at_ms;
@@ -4517,6 +4511,22 @@ void ml_coord_task(void *arg) {
 
                 ESP_LOGI(TAG, "Reconnecting in %lu ms (attempt %d)",
                          (unsigned long)backoff_ms, reconnect_attempts + 1);
+
+                /* #90: a session that ended because a receive buffer could not
+                 * be allocated ends the same way on the next try - the heap
+                 * does not get less fragmented by waiting. Count such sessions
+                 * in a row (the fetch and the stream alike; reaching CONNECTED
+                 * in between does not clear it, a session that ends for any
+                 * other reason does) so the owner can restart the whole stack,
+                 * which fetches the map with a free heap as boot does. Only on
+                 * an instance that has been connected: a board that can never
+                 * fit the map must not be restarted in a loop. */
+                if (s_alloc_failed && ml->connected_at_ms != 0) {
+                    if (ml->ctrl_nomem_streak < 255) ml->ctrl_nomem_streak++;
+                } else {
+                    ml->ctrl_nomem_streak = 0;
+                }
+                s_alloc_failed = false;
 
                 ml->state = ML_STATE_RECONNECTING;
 
