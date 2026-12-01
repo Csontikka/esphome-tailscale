@@ -51,8 +51,20 @@ static const char *TAG = "ml_coord";
  * Kept under ~200 characters: ESPHome truncates log lines from non-main
  * tasks at 255 characters (task_log_buffer MAX_TEXT_SIZE), and this one is
  * logged from the coord task. */
+static bool s_alloc_failed;   /* set by log_alloc_failure(); the coord task clears it before a fetch */
+
 static void log_alloc_failure(const char *what, size_t size)
 {
+    s_alloc_failed = true;
+    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) {
+        /* No PSRAM: there is no buffer size to lower and no PSRAM to free. */
+        ESP_LOGE(TAG, "%s: cannot allocate %u KB - internal free %u KB (largest block %u KB). "
+                      "No PSRAM: the tailnet map does not fit the free internal RAM right now",
+                 what, (unsigned)((size + 1023) / 1024),
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+        return;
+    }
     ESP_LOGE(TAG, "%s: cannot allocate %u KB - PSRAM free %u KB (largest %u KB), "
                   "internal free %u KB (largest %u KB). Lower netmap_buffer_kb "
                   "(Kconfig: ML_H2/JSON_BUFFER_SIZE_KB) or free PSRAM",
@@ -4122,8 +4134,34 @@ void ml_coord_task(void *arg) {
             ESP_LOGI(TAG, "Fetching peers...");
             {
                 bool lp_started = false;
-                int fp_rc = do_map_exchange(ml, &noise, true);
+                s_alloc_failed = false;
+                int fp_rc;
+                if (ml_small_ram() && ml->connected_at_ms != 0 && ml->vpn_ip != 0 && ml->peer_count > 0) {
+                    /* #90: a control-plane reconnect on a chip without PSRAM.
+                     * The first fetch of this run was taken with the heap
+                     * still free; now the WireGuard peers, the relay TLS
+                     * session and everything else are up, and the one
+                     * contiguous block the whole map needs is gone (measured
+                     * on an ESP32-C3, 9 peers: 31 KB map, 29 KB largest
+                     * block, and growing the buffer needs old + new at once).
+                     * Retrying never helps. The map of this run is still
+                     * held, so do not fetch it again: open the stream and
+                     * follow the updates, exactly as after the first fetch. */
+                    ESP_LOGI(TAG, "No PSRAM: keeping the tailnet map of this run, not fetching it again");
+                    fp_rc = 0;
+                } else {
+                    fp_rc = do_map_exchange(ml, &noise, true);
+                }
                 if (fp_rc < 0) {
+                    /* #90: a fetch that fails for lack of memory fails the same
+                     * way on every retry - the heap does not get less fragmented
+                     * by waiting. Count them so the owner can restart the whole
+                     * stack, which fetches the map with a free heap as boot does. */
+                    if (s_alloc_failed) {
+                        if (ml->ctrl_nomem_streak < 255) ml->ctrl_nomem_streak++;
+                    } else {
+                        ml->ctrl_nomem_streak = 0;
+                    }
                     ESP_LOGW(TAG, "MapRequest failed, will retry");
                     ml_conn_close(ml);
                     state = COORD_RECONNECTING;
@@ -4223,6 +4261,7 @@ void ml_coord_task(void *arg) {
 
             state = COORD_LONG_POLL;
             ml->state = ML_STATE_CONNECTED;
+            ml->ctrl_nomem_streak = 0;
             ml->connected_at_ms = ml_get_time_ms();
             reconnect_attempts = 0;
             last_activity_ms = ml->connected_at_ms;

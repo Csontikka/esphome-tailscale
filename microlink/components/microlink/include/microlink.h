@@ -312,6 +312,14 @@ uint64_t microlink_get_last_derp_heartbeat_ms(const microlink_t *ml);
  * not yet connected. */
 uint64_t microlink_get_ctrl_last_rx_ms(const microlink_t *ml);
 
+/* Number of consecutive tailnet-map fetches that failed because the receive
+ * buffer could not be allocated, counted only on an instance that has been
+ * connected before (a re-fetch after a control-plane reconnect). Waiting does
+ * not help there: the map has to be fetched with the heap as free as it is at
+ * start, i.e. after a full stop + start. 0 on a first connect, so a board
+ * that can never fit the map does not restart in a loop. */
+uint8_t microlink_get_ctrl_nomem_streak(const microlink_t *ml);
+
 /* eTaskState snapshot of the four internal worker tasks. Each field holds
  * the FreeRTOS eTaskState (eRunning/eReady/eBlocked/eSuspended/eDeleted)
  * cast to int, or -1 if the task handle has not been created yet. */
