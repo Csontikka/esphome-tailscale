@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.34] — 2026-12-01
+
 ### Added
 
 - **`derp_region`: set the home DERP relay region yourself** ([#87](https://github.com/Csontikka/esphome-tailscale/issues/87)). Until now the home region was region 4 (Frankfurt) unless `netcheck_override` moved it, and `netcheck_override` only moves when another region is at least 50 ms faster, so a device in France stayed on Frankfurt while every other device of the tailnet sat on Paris. `derp_region: 18` puts it on Paris from the first connection. A device on the same region as its peers needs one relay connection where it needed two. A region the tailnet's DERP map does not have falls back to one it has, with a warning in the log. `derp_region` and `netcheck_override` cannot be combined. Unset, nothing changes.
