@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.36] — 2026-12-01
+
 ### Fixed
 
 - **Without PSRAM, the control connection now recovers after a reconnect** ([#90](https://github.com/Csontikka/esphome-tailscale/issues/90)). On a chip without PSRAM (the experimental mode, measured on an ESP32-C3 with a 9-peer tailnet) any control-connection reconnect - the `VPN Reconnect` button, a lost connection, a Wi-Fi change - could leave the device retrying forever with `control-plane receive buffer: cannot allocate ...`: the whole tailnet map was fetched again while everything was running, and the one contiguous block it needs (31 KB there, against a 29 KB largest free block) no longer existed. The tunnel kept working, but the device stopped learning about peer, key and relay changes until it was rebooted. Now the device keeps the map it has and reopens the update stream, which takes about two seconds. The stream's first message is the full map: if it fits the free memory it is applied and that is all; if it does not, the VPN stack is restarted once, which fetches a fresh map with a free heap the way a start does (the tunnel is down for about ten seconds). Either way the device ends up connected with a current map. Boards with PSRAM fetch the map again as before.
