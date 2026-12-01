@@ -58,6 +58,7 @@ static bool s_alloc_failed;
 
 static void log_alloc_failure(const char *what, size_t size)
 {
+    s_alloc_failed = true;   /* every caller gives the session up */
     if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) {
         /* No PSRAM: there is no buffer size to lower and no PSRAM to free. */
         ESP_LOGE(TAG, "%s: cannot allocate %u KB - internal free %u KB (largest block %u KB). "
@@ -786,7 +787,6 @@ static int noise_recv_into(microlink_t *ml, ml_noise_state_t *noise,
         uint8_t *next = ml_realloc_prefer_psram(*buf, want);
         if (!next) {
             log_alloc_failure("control-plane receive buffer", want);
-            s_alloc_failed = true;
             return ML_NOISE_RECV_DESYNC;
         }
         *buf = next;
@@ -796,7 +796,6 @@ static int noise_recv_into(microlink_t *ml, ml_noise_state_t *noise,
     uint8_t *ciphertext = ml_psram_malloc(ct_len);
     if (!ciphertext) {
         log_alloc_failure("Noise ciphertext buffer", ct_len);
-        s_alloc_failed = true;
         return ML_NOISE_RECV_DESYNC;
     }
 
@@ -2829,7 +2828,6 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
         h2_recv = ml_psram_malloc(ML_H2_BUFFER_SIZE);
         if (!h2_recv) {
             log_alloc_failure("MapResponse HTTP/2 receive buffer", ML_H2_BUFFER_SIZE);
-            s_alloc_failed = true;
             return -1;
         }
         h2_cap = ML_H2_BUFFER_SIZE;
@@ -3600,6 +3598,15 @@ static bool lp_acc_append(microlink_t *ml, const uint8_t *data, size_t len) {
                              (unsigned)size,
                              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
                              (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+                    if (ml->lp_full_map_owed) {
+                        /* #90: this was the map that stood in for the fetch
+                         * skipped at the reconnect. Without it nothing brings
+                         * in what changed while the control connection was
+                         * down (new peers, new keys); only a fetch with a free
+                         * heap can, and that takes a full stop + start. */
+                        ml->lp_full_map_owed = false;
+                        ml->map_stale = true;
+                    }
                     size_t in_data = msg_total - ml->lp_acc_len;   /* bytes of it in `data` and beyond */
                     free(ml->lp_acc);
                     ml->lp_acc = NULL;
@@ -3967,6 +3974,9 @@ static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
             }
             ps[size] = saved;
             if (update_json) {
+                if (ml->lp_full_map_owed && cJSON_GetObjectItem(update_json, "Peers")) {
+                    ml->lp_full_map_owed = false;   /* the full map arrived and fits */
+                }
                 apply_long_poll_map(ml, update_json);
                 cJSON_Delete(update_json);
                 s_map_text = NULL;
@@ -4060,6 +4070,7 @@ void ml_coord_task(void *arg) {
             break;
 
         case COORD_STUN_PROBE:
+            s_alloc_failed = false;   /* a new session: nothing left over from the last one */
             ESP_LOGI(TAG, "Running STUN probe...");
             /* Pre-resolve STUN servers (cached, only resolves once) */
             ml_stun_resolve_servers(ml);
@@ -4152,6 +4163,7 @@ void ml_coord_task(void *arg) {
                      * held, so do not fetch it again: open the stream and
                      * follow the updates, exactly as after the first fetch. */
                     ESP_LOGI(TAG, "No PSRAM: keeping the tailnet map of this run, not fetching it again");
+                    ml->lp_full_map_owed = true;   /* the stream's first full map has to make up for it */
                     fp_rc = 0;
                 } else {
                     fp_rc = do_map_exchange(ml, &noise, true);

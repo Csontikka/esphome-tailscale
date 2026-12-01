@@ -320,6 +320,13 @@ uint64_t microlink_get_ctrl_last_rx_ms(const microlink_t *ml);
  * connect, so a board that can never fit the map does not restart in a loop. */
 uint8_t microlink_get_ctrl_nomem_streak(const microlink_t *ml);
 
+/* Chips without PSRAM only: true when the control connection was re-established
+ * without a fresh tailnet map - the fetch is skipped there after a reconnect
+ * (it does not fit the heap in use), and the full map the stream sends instead
+ * did not fit either. What changed while the connection was down (peers added,
+ * removed or re-keyed) is then unknown; a full stop + start fetches it. */
+bool microlink_map_stale(const microlink_t *ml);
+
 /* eTaskState snapshot of the four internal worker tasks. Each field holds
  * the FreeRTOS eTaskState (eRunning/eReady/eBlocked/eSuspended/eDeleted)
  * cast to int, or -1 if the task handle has not been created yet. */

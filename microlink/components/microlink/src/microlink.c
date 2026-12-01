@@ -756,6 +756,10 @@ uint64_t microlink_get_ctrl_last_rx_ms(const microlink_t *ml) {
     return ml ? ml->ctrl_last_rx_ms : 0;
 }
 
+bool microlink_map_stale(const microlink_t *ml) {
+    return ml && ml->map_stale;
+}
+
 uint8_t microlink_get_ctrl_nomem_streak(const microlink_t *ml) {
     if (!ml || heap_caps_get_total_size(MALLOC_CAP_SPIRAM) != 0) return 0;
     return ml->ctrl_nomem_streak;
