@@ -67,8 +67,9 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_DISABLE_TELEMETRY, default=False): cv.boolean,
             # Measure every DERP region and adopt the fastest one instead of the
             # region the control plane echoed back. Off by default: a home-region
-            # change has to be announced to every peer, so it is disruptive, and
-            # the current selection logic is a plain threshold. Useful when the
+            # change has to be announced to every peer, so it is disruptive. The
+            # selection follows the reference client: the fastest region at first,
+            # then sticky (netcheck_override_threshold). Useful when the
             # device is far from the default region (e.g. Frankfurt fallback on a
             # device in Australia) — see the README.
             cv.Optional(CONF_NETCHECK_OVERRIDE, default=False): cv.boolean,
@@ -76,7 +77,7 @@ CONFIG_SCHEMA = cv.All(
             # Off only for a self-hosted relay with a private CA.
             cv.Optional(CONF_DERP_TLS_VERIFY, default=True): cv.boolean,
             cv.Optional(
-                CONF_NETCHECK_OVERRIDE_THRESHOLD, default="50ms"
+                CONF_NETCHECK_OVERRIDE_THRESHOLD, default="10ms"
             ): cv.positive_time_period_milliseconds,
             # Reported to the control plane as Hostinfo.IPNVersion. Default off
             # (omitted): a public client should not claim a version by default.

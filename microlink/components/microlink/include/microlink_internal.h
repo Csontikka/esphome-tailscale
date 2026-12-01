@@ -652,6 +652,7 @@ struct microlink_s {
     uint32_t netcheck_map_fp;
     uint64_t netcheck_done_ms;
     uint16_t netcheck_best;
+    bool netcheck_home_picked;     /* netcheck override has chosen the home region in this run (the first pick is not sticky) */
 
     /* ml_get_time_ms() value when state transitioned to CONNECTED. 0 means
      * not currently connected. Used for the GUI tailnet uptime row. */
@@ -820,6 +821,21 @@ esp_err_t ml_stun_send_probe_ipv6(microlink_t *ml, const uint8_t *server_ip6, ui
  * a STUN binding request in parallel, measures RTT, returns the
  * region_id with the lowest RTT. Returns 0 if nothing responded. */
 uint16_t ml_netcheck_pick_best_derp(microlink_t *ml);
+
+/* Whether the home region in use stays although another region measured
+ * faster. The reference client's rule (tailscale net/netcheck,
+ * addReportHistoryAndSetPreferredDERP): a region that still answers - a STUN
+ * reply (cur_rtt_ms > 0) or a live relay connection - is kept unless the
+ * fastest one is at least min_gain_ms AND a third faster. A home-region change
+ * is a relay reconnect plus an announcement every peer has to pick up, so two
+ * regions a few ms apart must not trade places with every measurement. */
+static inline bool ml_netcheck_keep_current(uint16_t cur_rtt_ms, uint16_t best_rtt_ms,
+                                            bool cur_reachable, uint32_t min_gain_ms) {
+    if (!cur_reachable) return false;
+    if ((int32_t)cur_rtt_ms - (int32_t)best_rtt_ms < (int32_t)min_gain_ms) return true;
+    if ((uint32_t)best_rtt_ms * 3 > (uint32_t)cur_rtt_ms * 2) return true;
+    return false;
+}
 bool ml_stun_parse_response(const uint8_t *data, size_t len,
                              uint32_t *out_ip, uint16_t *out_port);
 bool ml_stun_parse_response_ipv6(const uint8_t *data, size_t len,

@@ -2377,11 +2377,9 @@ static bool derp_map_finish(microlink_t *ml) {
      * Whether we then override the control-plane HomeDERP is gated
      * by two policy knobs (microlink_config_t):
      *   netcheck_override_enabled  — kill switch
-     *   netcheck_override_threshold_ms — hysteresis: only switch
-     *       when the measured region beats the control-plane region
-     *       by at least N ms (avoids ping-ponging between regions
-     *       with near-identical latency, e.g. Frankfurt 100 ms vs
-     *       Sao Paulo 86 ms with a 50 ms threshold = stay on FFM). */
+     *   netcheck_override_threshold_ms — stickiness of the region in
+     *       use once this run has picked one: leave it only for a
+     *       region at least N ms and a third faster. */
     if (ml->derp_region_count > 0) {
         /* The control plane re-sends the DERPMap on the stream (the first
          * update after the initial map on Tailscale SaaS, every map on
@@ -2438,13 +2436,28 @@ static bool derp_map_finish(microlink_t *ml) {
                 if (ml->derp_regions[r].region_id == measured) measured_rtt = ml->derp_rtt_ms[r];
                 if (ml->derp_regions[r].region_id == cur) cur_rtt = ml->derp_rtt_ms[r];
             }
-            bool cur_has_rtt = (cur != 0 && cur_rtt > 0);
-            int32_t improvement = cur_has_rtt ? (int32_t)cur_rtt - (int32_t)measured_rtt : INT32_MAX;
-            int32_t thresh = (int32_t)ml->config.netcheck_override_threshold_ms;
-            if (improvement >= thresh) {
-                ESP_LOGI(TAG, "Netcheck override: %u (%ums) -> %u (%ums), improvement %ldms >= %ldms threshold",
-                         cur, cur_rtt, measured, measured_rtt, (long)improvement, (long)thresh);
+            /* The rule of the reference client (net/netcheck,
+             * addReportHistoryAndSetPreferredDERP). The first pick takes the
+             * fastest region as it is: `cur` is then only the built-in
+             * default or what an earlier boot had announced, nothing this
+             * run chose. After that the region in use is sticky, see
+             * ml_netcheck_keep_current(). */
+            bool first_pick = !ml->netcheck_home_picked;
+            bool cur_reachable = cur_rtt > 0 || ml->derp.connected;
+            uint32_t min_gain = ml->config.netcheck_override_threshold_ms;
+            if (first_pick || !ml_netcheck_keep_current(cur_rtt, measured_rtt, cur_reachable, min_gain)) {
+                if (first_pick) {
+                    ESP_LOGI(TAG, "Netcheck override: first pick, home DERP %u (%ums) -> %u (%ums), the fastest region",
+                             cur, cur_rtt, measured, measured_rtt);
+                } else if (!cur_reachable) {
+                    ESP_LOGI(TAG, "Netcheck override: home DERP %u did not answer -> %u (%ums)",
+                             cur, measured, measured_rtt);
+                } else {
+                    ESP_LOGI(TAG, "Netcheck override: home DERP %u (%ums) -> %u (%ums), at least %lums and a third faster",
+                             cur, cur_rtt, measured, measured_rtt, (unsigned long)min_gain);
+                }
                 ml->derp_home_region = measured;
+                ml->netcheck_home_picked = true;
                 /* The control plane learns the new home with the next Hostinfo
                  * (endpoint update), and the relay connection follows: the
                  * home relay is where peers send to us, so sitting on the old
@@ -2455,11 +2468,12 @@ static bool derp_map_finish(microlink_t *ml) {
                     xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
                 }
             } else {
-                ESP_LOGI(TAG, "Netcheck found %u (%ums) faster than current %u (%ums) but improvement %ldms < %ldms threshold — staying",
-                         measured, measured_rtt, cur, cur_rtt, (long)improvement, (long)thresh);
+                ESP_LOGI(TAG, "Netcheck found %u (%ums) faster than home DERP %u (%ums), but not by %lums and a third — staying",
+                         measured, measured_rtt, cur, cur_rtt, (unsigned long)min_gain);
             }
         } else if (measured > 0 && measured == cur) {
             ml->derp_home_region = measured;
+            ml->netcheck_home_picked = true;
         }
     }
 
