@@ -30,6 +30,13 @@ static std::atomic<microlink_t *> s_active_ml{nullptr};
 static std::atomic<bool> s_stop_in_progress{false};
 static uint32_t s_stop_start_ms{0};
 static constexpr uint32_t STOP_TIMEOUT_MS = 30000;
+// Reconnect ladder: rebind -> full restart -> reboot. A rebind re-registers and
+// fetches the tailnet map again; a full restart also has to stop the old
+// instance first, and a reboot is the last resort, so it gets the most time.
+static constexpr uint32_t RECONNECT_REBIND_TIMEOUT_MS = 30000;
+static constexpr uint32_t RECONNECT_FULL_TIMEOUT_MS = 90000;
+// Consecutive out-of-memory tailnet-map fetches before the stack is restarted (#90).
+static constexpr uint8_t CTRL_NOMEM_RESTART_AFTER = 3;
 
 static void microlink_stop_task(void *arg) {
   auto *ml = static_cast<microlink_t *>(arg);
@@ -460,16 +467,32 @@ void TailscaleComponent::loop() {
     }
   }
 
+  // #90: after a control-plane reconnect the tailnet map is fetched again, on
+  // a heap that is in full use. Without PSRAM the receive buffer may no longer
+  // fit, and it never will by retrying. Restart the whole stack instead: that
+  // fetches the map first, the way boot does.
+  if ((this->reconnect_phase_ == RECONNECT_IDLE || this->reconnect_phase_ == RECONNECT_REBIND) &&
+      this->ml_ != nullptr && microlink_get_ctrl_nomem_streak(this->ml_) >= CTRL_NOMEM_RESTART_AFTER) {
+    ESP_LOGW(TAG, "Control connection: no memory for the tailnet map in %u attempts, restarting the VPN stack",
+             (unsigned) CTRL_NOMEM_RESTART_AFTER);
+    this->detach_and_stop_instance_();
+    this->reconnect_phase_ = RECONNECT_FULL;
+    this->reconnect_start_ms_ = millis();
+  }
+
   // Reconnect state machine
   if (this->reconnect_phase_ != RECONNECT_IDLE && this->ml_ != nullptr) {
     uint32_t elapsed = millis() - this->reconnect_start_ms_;
     switch (this->reconnect_phase_) {
       case RECONNECT_REBIND:
-        if (this->is_connected()) {
+        // The state only ever reports CONNECTED, so "still connected" says
+        // nothing about the rebind; a new CONNECTED after the request does.
+        if (this->connection_count_ != this->reconnect_base_count_) {
           ESP_LOGI(TAG, "Reconnect: rebind succeeded");
           this->reconnect_phase_ = RECONNECT_IDLE;
-        } else if (elapsed > 15000) {
-          ESP_LOGW(TAG, "Reconnect: rebind failed after 15s, trying full restart...");
+        } else if (elapsed > RECONNECT_REBIND_TIMEOUT_MS) {
+          ESP_LOGW(TAG, "Reconnect: rebind did not reconnect in %us, trying full restart...",
+                   (unsigned) (RECONNECT_REBIND_TIMEOUT_MS / 1000));
           this->detach_and_stop_instance_();
           this->reconnect_phase_ = RECONNECT_FULL;
           this->reconnect_start_ms_ = millis();
@@ -480,8 +503,9 @@ void TailscaleComponent::loop() {
         if (this->is_connected()) {
           ESP_LOGI(TAG, "Reconnect: full restart succeeded");
           this->reconnect_phase_ = RECONNECT_IDLE;
-        } else if (elapsed > 30000) {
-          ESP_LOGE(TAG, "Reconnect: full restart failed after 30s, rebooting device...");
+        } else if (elapsed > RECONNECT_FULL_TIMEOUT_MS) {
+          ESP_LOGE(TAG, "Reconnect: full restart failed after %us, rebooting device...",
+                   (unsigned) (RECONNECT_FULL_TIMEOUT_MS / 1000));
           this->reconnect_phase_ = RECONNECT_REBOOT;
           App.safe_reboot();
         }
@@ -1004,6 +1028,7 @@ void TailscaleComponent::request_reconnect() {
   ESP_LOGI(TAG, "Reconnect requested: starting phase 1 (rebind)...");
   this->reconnect_phase_ = RECONNECT_REBIND;
   this->reconnect_start_ms_ = millis();
+  this->reconnect_base_count_ = this->connection_count_;
   esp_err_t err = microlink_rebind(this->ml_);
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "Rebind call failed (%d), escalating to full restart...", err);

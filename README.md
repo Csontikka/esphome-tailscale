@@ -405,7 +405,7 @@ Every default-package entity has a stable `tailscale_*` ESPHome `id` (e.g. `tail
 
 | Entity | Description |
 | --- | --- |
-| **VPN Reconnect** | Triggers the three-phase reconnect state machine (rebind → full restart → reboot). Useful if you suspect the tunnel is wedged. |
+| **VPN Reconnect** | Triggers the three-phase reconnect state machine: rebind (reconnect the control plane and the relay), then a full restart of the VPN stack if the control connection is not back within 30 s, then a reboot if that has not connected within 90 s. Useful if you suspect the tunnel is wedged. |
 | **Reboot** | Standard ESPHome restart button. |
 
 ---
@@ -849,7 +849,8 @@ What that means in practice:
 
 - **It is tight.** Tens of kilobytes of headroom, not hundreds. Another memory-hungry component (Bluetooth proxy, camera, display, audio) may not fit next to it.
 - **`max_peers` is the main lever.** Each slot costs internal RAM, and the more slots are in use the less room is left for the tailnet map itself. But a node that does not get a slot cannot reach the device, so on a tailnet larger than `max_peers` only the first `max_peers` nodes of the map can connect. A small tailnet (or a tagged, ACL-restricted node that only sees a few peers) is the case this mode is for.
-- **The whole tailnet map still has to fit in one piece.** It is buffered before it is parsed, so it needs a contiguous free block of its own size — about 29 KB for a 14-node tailnet. `netmap_buffer_kb` is only the upper limit (64 KB by default on chips without PSRAM support). If the *first* map after connecting does not fit, the device cannot connect; a later full update that does not fit is skipped as described above. A tailnet of hundreds of nodes will not fit.
+- **The whole tailnet map still has to fit in one piece.** It is buffered before it is parsed, so it needs a contiguous free block of its own size — about 29 KB for a 14-node tailnet. `netmap_buffer_kb` is only the upper limit (64 KB by default on chips without PSRAM support). If the *first* map after a start does not fit, the device cannot connect; a later full update that does not fit is skipped as described above. A tailnet of hundreds of nodes will not fit.
+- **After a control-connection reconnect the map is not fetched again.** By then the heap is in full use and the block the whole map needs is usually gone, so the device keeps the map it already has and only follows the updates. Peers that changed while the control connection was down can therefore arrive late. Should a fetch still fail for lack of memory three times in a row, the VPN stack is restarted, which fetches a fresh map with a free heap (the tunnel is down for some seconds while it does).
 - **Classic ESP32 without PSRAM is not expected to work** next to ESPHome: its internal heap is split into separate regions and the largest free block is too small. Not measured on hardware.
 - **ESP32-C6** has more internal RAM than the C3 and should fare better; it has not been measured here.
 - **Throughput is lower** than on an ESP32-S3: one 160 MHz core does the WireGuard and the handshake cryptography.

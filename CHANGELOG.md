@@ -10,6 +10,13 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Fixed
+
+- **Without PSRAM, the control connection now recovers after a reconnect** ([#90](https://github.com/Csontikka/esphome-tailscale/issues/90)). On a chip without PSRAM (the experimental mode, measured on an ESP32-C3 with a 9-peer tailnet) any control-connection reconnect - the `VPN Reconnect` button, a lost connection, a Wi-Fi change - could leave the device retrying forever with `control-plane receive buffer: cannot allocate ...`: the whole tailnet map was fetched again while everything was running, and the one contiguous block it needs (31 KB there, against a 29 KB largest free block) no longer existed. The tunnel kept working, but the device stopped learning about peer, key and relay changes until it was rebooted. Now the device keeps the map it already has and only reopens the update stream, so the reconnect takes about two seconds and needs no large buffer. Boards with PSRAM fetch the map again as before.
+- **A map fetch that keeps failing for lack of memory restarts the VPN stack instead of retrying forever.** After three such failures in a row on a connection that had worked before, the stack is stopped and started again, which fetches the map with a free heap the way a boot does. This is a safety net; a board that can never fit the map at its first connect is not restarted in a loop.
+- **The `VPN Reconnect` button no longer reports success before anything has reconnected.** It used to check whether the device was "connected", which stays true while the control connection is being rebuilt, so `Reconnect: rebind succeeded` was logged at once and the later steps (full restart, reboot) could never run. It now waits for the control connection to come back: 30 s for the rebind (was 15), then a full restart with 90 s to connect (was 30), then a reboot.
+- **The out-of-memory message no longer suggests freeing PSRAM on a board that has none.**
+
 ## [0.5.35] — 2026-12-01
 
 ### Changed

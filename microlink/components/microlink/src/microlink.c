@@ -756,6 +756,10 @@ uint64_t microlink_get_ctrl_last_rx_ms(const microlink_t *ml) {
     return ml ? ml->ctrl_last_rx_ms : 0;
 }
 
+uint8_t microlink_get_ctrl_nomem_streak(const microlink_t *ml) {
+    return (ml && ml->connected_at_ms != 0) ? ml->ctrl_nomem_streak : 0;
+}
+
 void microlink_get_task_states(const microlink_t *ml, microlink_task_states_t *out) {
     if (!out) return;
     out->net_io  = (ml && ml->net_io_task)  ? (int)eTaskGetState(ml->net_io_task)  : -1;

@@ -657,6 +657,7 @@ struct microlink_s {
     /* ml_get_time_ms() value when state transitioned to CONNECTED. 0 means
      * not currently connected. Used for the GUI tailnet uptime row. */
     uint64_t connected_at_ms;
+    uint8_t ctrl_nomem_streak;     /* consecutive netmap fetches that failed because a receive buffer could not be allocated (#90) */
 
     /* ml_get_time_ms() captured at the top of the DERP I/O task's most
      * recent loop iteration. A frozen value means that task is wedged in

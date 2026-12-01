@@ -205,6 +205,9 @@ class TailscaleComponent : public Component {
   enum ReconnectPhase : uint8_t { RECONNECT_IDLE, RECONNECT_REBIND, RECONNECT_FULL, RECONNECT_REBOOT };
   ReconnectPhase reconnect_phase_{RECONNECT_IDLE};
   uint32_t reconnect_start_ms_{0};
+  // connection_count_ when the rebind was requested: the rebind has succeeded
+  // once the control connection came up again, i.e. the count moved on.
+  uint32_t reconnect_base_count_{0};
 
   // Switch rollback state (60s dead man's switch)
   bool enable_rollback_pending_{false};
