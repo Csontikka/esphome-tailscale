@@ -659,6 +659,8 @@ struct microlink_s {
      * control connection drops (#90 relies on that: "a map of this run is
      * held"). Used for the GUI tailnet uptime row. */
     uint64_t connected_at_ms;
+    bool lp_full_map_owed;         /* the fetch was skipped at this reconnect (#90): the stream's first full map replaces it */
+    bool map_stale;                /* ...and that map did not fit either: the map held may miss what changed during the outage */
     uint8_t ctrl_nomem_streak;     /* consecutive control sessions that ended because a receive buffer could not be allocated (#90) */
 
     /* ml_get_time_ms() captured at the top of the DERP I/O task's most

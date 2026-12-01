@@ -473,12 +473,23 @@ void TailscaleComponent::loop() {
   // fit, and it never will by retrying. Restart the whole stack instead: that
   // fetches the map first, the way boot does.
   if ((this->reconnect_phase_ == RECONNECT_IDLE || this->reconnect_phase_ == RECONNECT_REBIND) &&
-      this->ml_ != nullptr && microlink_get_ctrl_nomem_streak(this->ml_) >= CTRL_NOMEM_RESTART_AFTER) {
-    ESP_LOGW(TAG, "Control connection: no memory for the tailnet map in %u attempts, restarting the VPN stack",
-             (unsigned) CTRL_NOMEM_RESTART_AFTER);
-    this->detach_and_stop_instance_();
-    this->reconnect_phase_ = RECONNECT_FULL;
-    this->reconnect_start_ms_ = millis();
+      this->ml_ != nullptr) {
+    bool restart = false;
+    if (microlink_get_ctrl_nomem_streak(this->ml_) >= CTRL_NOMEM_RESTART_AFTER) {
+      ESP_LOGW(TAG, "Control connection: out of memory %u times in a row, restarting the VPN stack",
+               (unsigned) CTRL_NOMEM_RESTART_AFTER);
+      restart = true;
+    } else if (microlink_map_stale(this->ml_)) {
+      // The control connection is back, but the full tailnet map did not fit
+      // the heap in use, so changes made while it was down would be missed.
+      ESP_LOGW(TAG, "Reconnected without a fresh tailnet map (no memory for it), restarting the VPN stack to fetch one");
+      restart = true;
+    }
+    if (restart) {
+      this->detach_and_stop_instance_();
+      this->reconnect_phase_ = RECONNECT_FULL;
+      this->reconnect_start_ms_ = millis();
+    }
   }
 
   // While there is no instance (the old one is still stopping, the network is
