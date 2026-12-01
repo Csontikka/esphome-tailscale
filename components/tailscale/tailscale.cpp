@@ -247,6 +247,7 @@ void TailscaleComponent::start_microlink_() {
   config.netcheck_override_enabled = this->netcheck_override_;
   config.netcheck_override_threshold_ms = this->netcheck_override_threshold_ms_;
   config.derp_tls_verify = this->derp_tls_verify_;
+  config.preferred_derp_region = this->derp_region_;
   // Hostinfo.IPNVersion: tailscale parses this as version.Long() ("x.y.z-t<hash>-g<hash>");
   // a value missing the hash suffix is silently not displayed, so accept a bare "1.98.9"
   // and append synthetic hashes. Empty => field omitted entirely (the default).
@@ -501,6 +502,9 @@ void TailscaleComponent::dump_config() {
   if (this->netcheck_override_) {
     ESP_LOGCONFIG(TAG, "  Netcheck Override: enabled (threshold %ums)",
                   (unsigned) this->netcheck_override_threshold_ms_);
+  }
+  if (this->derp_region_ != 0) {
+    ESP_LOGCONFIG(TAG, "  Home DERP Region: %u (set in YAML)", (unsigned) this->derp_region_);
   }
   ESP_LOGCONFIG(TAG, "  DERP TLS Verify: %s", this->derp_tls_verify_ ? "on" : "off (private CA)");
   ESP_LOGCONFIG(TAG, "  Debug Log: switch-controlled (NVS-persisted)");

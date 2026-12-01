@@ -2429,7 +2429,8 @@ static bool derp_map_finish(microlink_t *ml) {
         uint16_t cur = ml->derp_home_region ? ml->derp_home_region : cp;
 
         if (!ml->config.netcheck_override_enabled) {
-            ESP_LOGI(TAG, "Netcheck override disabled by config — using control-plane DERP %u", cp);
+            ESP_LOGI(TAG, "Netcheck override disabled by config — home DERP stays %u (%s)", cur,
+                     ml->config.preferred_derp_region ? "set in config" : "built-in default");
         } else if (measured > 0 && measured != cur) {
             /* Look up RTTs from ml->derp_rtt_ms (aligned with derp_regions[]). */
             uint16_t measured_rtt = 0, cur_rtt = 0;

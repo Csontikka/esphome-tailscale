@@ -42,47 +42,66 @@ CONF_DERP_TLS_VERIFY = "derp_tls_verify"
 CONF_NETCHECK_OVERRIDE_THRESHOLD = "netcheck_override_threshold"
 CONF_IPN_VERSION = "ipn_version"
 CONF_NETMAP_BUFFER_KB = "netmap_buffer_kb"
+CONF_DERP_REGION = "derp_region"
 tailscale_ns = cg.esphome_ns.namespace("tailscale")
 TailscaleComponent = tailscale_ns.class_("TailscaleComponent", cg.Component)
 
-CONFIG_SCHEMA = cv.Schema(
-    {
-        cv.GenerateID(): cv.declare_id(TailscaleComponent),
-        cv.Required(CONF_AUTH_KEY): cv.string,
-        cv.Optional(CONF_HOSTNAME, default=""): cv.string,
-        cv.Optional(CONF_MAX_PEERS, default=16): cv.int_range(min=1, max=64),
-        cv.Optional(CONF_LOGIN_SERVER, default=""): cv.string,
-        cv.Optional(CONF_DISABLE_TELEMETRY, default=False): cv.boolean,
-        # Measure every DERP region and adopt the fastest one instead of the
-        # region the control plane echoed back. Off by default: a home-region
-        # change has to be announced to every peer, so it is disruptive, and
-        # the current selection logic is a plain threshold. Useful when the
-        # device is far from the default region (e.g. Frankfurt fallback on a
-        # device in Australia) — see the README.
-        cv.Optional(CONF_NETCHECK_OVERRIDE, default=False): cv.boolean,
-        # Verify the DERP relay's TLS certificate (ESP-IDF certificate bundle).
-        # Off only for a self-hosted relay with a private CA.
-        cv.Optional(CONF_DERP_TLS_VERIFY, default=True): cv.boolean,
-        cv.Optional(
-            CONF_NETCHECK_OVERRIDE_THRESHOLD, default="50ms"
-        ): cv.positive_time_period_milliseconds,
-        # Reported to the control plane as Hostinfo.IPNVersion. Default off
-        # (omitted): a public client should not claim a version by default.
-        # Set it only to clear the admin console's "Device is too old" gate,
-        # e.g. ipn_version: "1.98.9". See README (Troubleshooting).
-        cv.Optional(CONF_IPN_VERSION, default=""): cv.string,
-        # Size (KB) of the PSRAM buffer microlink allocates for a netmap fetch
-        # (and afterwards of the long-poll accumulator). Since #48 the fetch
-        # needs one such block, not two. Without PSRAM nothing is pre-allocated
-        # and this is only the upper limit for the tailnet map. The Kconfig default (512) is sized for
-        # 300+ peer tailnets; on a 2 MB-PSRAM board that shares PSRAM with
-        # other components the 2 x 512 KB allocation fails and every
-        # MapRequest dies within milliseconds of a successful registration
-        # (#45). 128 is plenty below ~50 peers. No default here on purpose:
-        # unset leaves the Kconfig value (and any sdkconfig_options override)
-        # untouched, so existing builds do not change.
-        cv.Optional(CONF_NETMAP_BUFFER_KB): cv.int_range(min=64, max=2048),
-    }
+
+def _validate_derp_choice(config):
+    if CONF_DERP_REGION in config and config[CONF_NETCHECK_OVERRIDE]:
+        raise cv.Invalid(
+            "derp_region sets the home DERP region explicitly and netcheck_override "
+            "picks it by measured latency - set only one of them"
+        )
+    return config
+
+
+CONFIG_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(TailscaleComponent),
+            cv.Required(CONF_AUTH_KEY): cv.string,
+            cv.Optional(CONF_HOSTNAME, default=""): cv.string,
+            cv.Optional(CONF_MAX_PEERS, default=16): cv.int_range(min=1, max=64),
+            cv.Optional(CONF_LOGIN_SERVER, default=""): cv.string,
+            cv.Optional(CONF_DISABLE_TELEMETRY, default=False): cv.boolean,
+            # Measure every DERP region and adopt the fastest one instead of the
+            # region the control plane echoed back. Off by default: a home-region
+            # change has to be announced to every peer, so it is disruptive, and
+            # the current selection logic is a plain threshold. Useful when the
+            # device is far from the default region (e.g. Frankfurt fallback on a
+            # device in Australia) — see the README.
+            cv.Optional(CONF_NETCHECK_OVERRIDE, default=False): cv.boolean,
+            # Verify the DERP relay's TLS certificate (ESP-IDF certificate bundle).
+            # Off only for a self-hosted relay with a private CA.
+            cv.Optional(CONF_DERP_TLS_VERIFY, default=True): cv.boolean,
+            cv.Optional(
+                CONF_NETCHECK_OVERRIDE_THRESHOLD, default="50ms"
+            ): cv.positive_time_period_milliseconds,
+            # Reported to the control plane as Hostinfo.IPNVersion. Default off
+            # (omitted): a public client should not claim a version by default.
+            # Set it only to clear the admin console's "Device is too old" gate,
+            # e.g. ipn_version: "1.98.9". See README (Troubleshooting).
+            cv.Optional(CONF_IPN_VERSION, default=""): cv.string,
+            # Size (KB) of the PSRAM buffer microlink allocates for a netmap fetch
+            # (and afterwards of the long-poll accumulator). Since #48 the fetch
+            # needs one such block, not two. Without PSRAM nothing is pre-allocated
+            # and this is only the upper limit for the tailnet map. The Kconfig default (512) is sized for
+            # 300+ peer tailnets; on a 2 MB-PSRAM board that shares PSRAM with
+            # other components the 2 x 512 KB allocation fails and every
+            # MapRequest dies within milliseconds of a successful registration
+            # (#45). 128 is plenty below ~50 peers. No default here on purpose:
+            # unset leaves the Kconfig value (and any sdkconfig_options override)
+            # untouched, so existing builds do not change.
+            cv.Optional(CONF_NETMAP_BUFFER_KB): cv.int_range(min=64, max=2048),
+            # Home DERP region, set explicitly (the persistent counterpart of
+            # `tailscale debug force-prefer-derp`), e.g. 18 = Paris. Unset keeps
+            # the built-in default (4, Frankfurt). A region the tailnet's DERP map
+            # does not have falls back to one it has. See the README.
+            cv.Optional(CONF_DERP_REGION): cv.int_range(min=1, max=65535),
+        }
+    ),
+    _validate_derp_choice,
 )
 
 
@@ -99,6 +118,8 @@ async def to_code(config):
 
     cg.add(var.set_netcheck_override(config[CONF_NETCHECK_OVERRIDE]))
     cg.add(var.set_derp_tls_verify(config[CONF_DERP_TLS_VERIFY]))
+    if CONF_DERP_REGION in config:
+        cg.add(var.set_derp_region(config[CONF_DERP_REGION]))
     cg.add(
         var.set_netcheck_override_threshold(
             config[CONF_NETCHECK_OVERRIDE_THRESHOLD].total_milliseconds
