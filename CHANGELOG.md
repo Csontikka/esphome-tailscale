@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.35] — 2026-12-01
+
 ### Changed
 
 - **`netcheck_override` now picks the home DERP region the way the official Tailscale client does.** Until now it only moved away from the region in use when another one measured at least 50 ms faster, so a device in Europe practically never left the built-in Frankfurt default: the European regions are 10–30 ms apart. Now the first measurement after a start takes the fastest region as it is. After that the region in use is sticky and is left only for a region that is at least `netcheck_override_threshold` **and** a third faster, or when it no longer answers. Regions the control plane marks as not to be used as a home region, and regions without a relay node, are no longer picked. The default of `netcheck_override_threshold` drops from `50ms` to `10ms` (the official client's value); a threshold set in your YAML keeps its value but no longer holds back the first pick. Nothing changes with `netcheck_override` off, which is still the default, or with `derp_region` set.
