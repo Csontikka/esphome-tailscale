@@ -165,7 +165,7 @@ class TailscaleComponent : public Component {
   std::string login_server_;
   bool telemetry_disabled_{false};
   bool netcheck_override_{false};
-  uint32_t netcheck_override_threshold_ms_{50};
+  uint32_t netcheck_override_threshold_ms_{10};
   bool derp_tls_verify_{true};
   uint16_t derp_region_{0};  // home DERP region set in YAML; 0 = built-in default
 

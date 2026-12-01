@@ -500,7 +500,7 @@ void TailscaleComponent::dump_config() {
     ESP_LOGCONFIG(TAG, "  Login Server: %s", this->login_server_.c_str());
   }
   if (this->netcheck_override_) {
-    ESP_LOGCONFIG(TAG, "  Netcheck Override: enabled (threshold %ums)",
+    ESP_LOGCONFIG(TAG, "  Netcheck Override: enabled (fastest region; later only for one %ums and a third faster)",
                   (unsigned) this->netcheck_override_threshold_ms_);
   }
   if (this->derp_region_ != 0) {

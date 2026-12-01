@@ -433,7 +433,7 @@ tailscale:
 | `login_server` | `""` | Custom control-plane host. Empty uses the official Tailscale SaaS coordinator. Set to a Headscale (or other Tailscale-compatible) coordinator to point the node elsewhere. Accepts a bare hostname, an IP, `host:port`, or a full `http://host[:port]` / `https://host[:port]` URL. HTTPS is validated against the ESP-IDF public-CA bundle (Let's Encrypt etc.; self-signed certs are not supported). Authentication and initial registration work end-to-end against Headscale 0.23.0; see *Custom control plane (Headscale)* under Deployment Notes for the current caveats. Leave empty for Tailscale SaaS. |
 | `disable_telemetry` | `false` | Set to `true` to turn off the anonymous telemetry (see [Telemetry](#telemetry)). |
 | `netcheck_override` | `false` | Measure the round-trip time to every DERP region and use the fastest one as the node's home relay, instead of the region the control plane reports. See *Picking the DERP region* below before enabling. |
-| `netcheck_override_threshold` | `50ms` | Only switch when the measured region is at least this much faster than the current one. Ignored unless `netcheck_override` is `true`. Prevents flapping between regions with near-identical latency. |
+| `netcheck_override_threshold` | `10ms` | Once a region has been picked, only leave it for one that is at least this much **and** a third faster. The first pick after a start is not held back by it. Ignored unless `netcheck_override` is `true`. |
 | `derp_region` | *(unset → 4, Frankfurt)* | Home DERP region ID, set explicitly, for example `18` for Paris. Use the region your other devices are on. Cannot be combined with `netcheck_override`. See *Picking the DERP region* below. |
 | `netmap_buffer_kb` | *(unset → 512)* | Size in KB of the PSRAM buffer used to fetch the netmap (and, afterwards, of the long-poll accumulator); the fetch needs one contiguous block of this size. The 512 KB default is sized for 300+ peer tailnets. On a 2 MB-PSRAM board, or one sharing PSRAM with a display/audio component, that allocation can fail and the device never gets past registration — set `128` (ample below ~50 peers). Range 64–2048. Leave unset unless you need it. Without PSRAM (experimental mode) nothing is pre-allocated; the value is only the upper limit for the tailnet map and defaults to 64 on chips that cannot have PSRAM. |
 | `derp_tls_verify` | `true` | Verify the DERP relay's TLS certificate against the ESP-IDF certificate bundle, as the reference client does. Tailscale's relays and a Headscale relay behind a public CA (Let's Encrypt) pass; set it to `false` only for a self-hosted relay with a private CA (a failed check says so in the log). The control plane is always verified; the relay connection is authenticated by the node key either way, so this closes the TLS layer itself. |
@@ -697,14 +697,17 @@ The number is the region ID from the tailnet's DERP map: `tailscale netcheck` on
 tailscale:
   auth_key: !secret tailscale_auth_key
   netcheck_override: true
-  netcheck_override_threshold: 50ms   # only switch if it's at least this much faster
 ```
 
 The two options contradict each other, so a configuration with both is rejected.
 
 It is off by default because a home-region change has to be announced to every peer before it takes effect, so switching is disruptive, and on a device already near the default region there is nothing to gain. Turn it on when the device is far from Frankfurt and relays (rather than connects directly) to its peers — a device that always has direct paths never uses its home relay at all.
 
-The threshold exists to prevent flapping: with two regions of near-identical latency, a device that re-picks on every measurement would keep re-announcing itself, and each announcement is a window where peers are still dialling the old region. Raise it if you see the home region changing repeatedly in the log; lower it only if a genuinely better region is being ignored.
+The choice follows the rule of the official Tailscale client. The first measurement after a start takes the fastest region as it is. From then on the region in use is sticky: the device leaves it only for a region that is at least `netcheck_override_threshold` (default `10ms`) **and** a third faster, or when the region in use stops answering. With Frankfurt at 22 ms and Paris at 32 ms a device on Paris stays there (10 ms is not a third), with Frankfurt at 20 ms and Sydney at 290 ms it moves.
+
+The stickiness exists to prevent flapping: with two regions of near-identical latency, a device that re-picks on every measurement would keep re-announcing itself, and each announcement is a window where peers are still dialling the old region. Raise `netcheck_override_threshold` if you see the home region changing repeatedly in the log.
+
+Two things the official client does are not implemented: it weighs several measurements from the last five minutes, where this device measures once per connect (two probes per region, the faster one counts), and it honours per-region scores sent by the control plane.
 
 Self-hosted Headscale usually publishes exactly one (embedded) region, in which case this option has nothing to choose between and changes nothing.
 
