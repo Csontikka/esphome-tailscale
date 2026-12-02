@@ -90,7 +90,7 @@ static uint32_t resolve_v4(const char *hostname) {
  * a node that relays. Picking a STUN-only region sent the relay connection to
  * the first usable region in the map instead, and the next map picked the
  * STUN-only one again: a relay reconnect with every map. */
-static bool region_can_be_home(const ml_derp_region_t *r) {
+bool ml_netcheck_region_can_be_home(const ml_derp_region_t *r) {
     if (r->avoid) return false;
     for (int j = 0; j < r->node_count; j++) {
         if (r->nodes[j].hostname[0] && !r->nodes[j].stun_only) return true;
@@ -357,7 +357,7 @@ uint16_t ml_netcheck_pick_best_derp(microlink_t *ml) {
                  * under a millisecond and still has to count as measured. */
                 uint32_t ms = probes[i].rtt_us / 1000;
                 ml->derp_rtt_ms[r] = ms > 0xFFFF ? 0xFFFF : (ms == 0 ? 1 : (uint16_t)ms);
-                if (probes[i].rtt_us < best_rtt && region_can_be_home(&ml->derp_regions[r])) {
+                if (probes[i].rtt_us < best_rtt && ml_netcheck_region_can_be_home(&ml->derp_regions[r])) {
                     best_rtt = probes[i].rtt_us;
                     best_region = probes[i].region_id;
                 }

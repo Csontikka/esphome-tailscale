@@ -66,7 +66,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_LOGIN_SERVER, default=""): cv.string,
             cv.Optional(CONF_DISABLE_TELEMETRY, default=False): cv.boolean,
             # Measure every DERP region and adopt the fastest one instead of the
-            # region the control plane echoed back. Off by default: a home-region
+            # built-in default (region 4). Off by default: a home-region
             # change has to be announced to every peer, so it is disruptive. The
             # selection follows the reference client: the fastest region at first,
             # then sticky (netcheck_override_threshold). Useful when the

@@ -248,9 +248,9 @@ void TailscaleComponent::start_microlink_() {
   config.device_name = this->hostname_.empty() ? nullptr : this->hostname_.c_str();
   config.max_peers = this->max_peers_;
   config.ctrl_host = this->login_server_.empty() ? nullptr : this->login_server_.c_str();
-  // Netcheck-driven home-DERP selection. Without this the region microlink
-  // starts on is whatever the control plane echoed back, which never changes —
-  // a device far from that region relays through it forever.
+  // Netcheck-driven home-DERP selection. Without this the home region is the
+  // built-in default (or derp_region), which never changes — a device far
+  // from that region relays through it forever.
   config.netcheck_override_enabled = this->netcheck_override_;
   config.netcheck_override_threshold_ms = this->netcheck_override_threshold_ms_;
   config.derp_tls_verify = this->derp_tls_verify_;

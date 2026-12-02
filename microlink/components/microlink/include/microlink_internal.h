@@ -827,6 +827,10 @@ esp_err_t ml_stun_send_probe_ipv6(microlink_t *ml, const uint8_t *server_ip6, ui
  * region_id with the lowest RTT. Returns 0 if nothing responded. */
 uint16_t ml_netcheck_pick_best_derp(microlink_t *ml);
 
+/* Whether a region may be the home region: not marked Avoid by the control
+ * plane and with at least one node that relays (not STUN-only). */
+bool ml_netcheck_region_can_be_home(const ml_derp_region_t *r);
+
 /* Whether the home region in use stays although another region measured
  * faster. The reference client's rule (tailscale net/netcheck,
  * addReportHistoryAndSetPreferredDERP): a region that still answers - a STUN
