@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.37] — 2026-12-02
+
 ### Fixed
 
 Edge cases in how the home DERP region is chosen when the control plane marks a region as "not to be used as a home region" ([#92](https://github.com/Csontikka/esphome-tailscale/issues/92)). They only show with a DERP map that uses that mark (a custom map on Headscale, or Tailscale taking a region out of rotation), and none of them broke the connection.
