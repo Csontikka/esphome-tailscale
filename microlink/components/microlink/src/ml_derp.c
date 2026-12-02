@@ -772,7 +772,8 @@ void ml_derp_rx_task(void *arg) {
 }
 
 /* ============================================================================
- * DERP Connection Management (called from coord task)
+ * DERP Connection Management (ml_derp_connect runs on the DERP I/O task;
+ * derp_home_region and netinfo_dirty are written there and on the coord task)
  * ========================================================================== */
 
 /* Drop the saved TLS session (see ml_derp_conn_t). Safe to call when none. */
