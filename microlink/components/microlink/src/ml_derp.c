@@ -818,9 +818,12 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
      * while our default is a public Tailscale region. Dialing the hardcoded
      * public fallback would connect us to infrastructure none of our peers
      * use, so pick the map's first usable region instead and make it home
-     * (peers on such tailnets live in that region too). */
-    if (!region_in_map && ml->derp_region_count > 0) {
+     * (peers on such tailnets live in that region too). A region the control
+     * plane marks Avoid ("not as a home region") is taken only when the map
+     * has no other usable one: pass 0 skips them, pass 1 does not. */
+    for (int pass = 0; pass < 2 && !region_in_map && ml->derp_region_count > 0; pass++) {
         for (int i = 0; i < ml->derp_region_count && !region_in_map; i++) {
+            if (pass == 0 && ml->derp_regions[i].avoid) continue;
             for (int j = 0; j < ml->derp_regions[i].node_count; j++) {
                 if (!ml->derp_regions[i].nodes[j].stun_only &&
                     ml->derp_regions[i].nodes[j].hostname[0]) {
@@ -828,8 +831,16 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
                     if (ml->derp_regions[i].nodes[j].derp_port > 0) {
                         derp_port = ml->derp_regions[i].nodes[j].derp_port;
                     }
-                    ESP_LOGW(TAG, "Home DERP region %u not in DERPMap — using region %u (%s)",
-                             ml->derp_home_region, ml->derp_regions[i].region_id, derp_host);
+                    /* A warning when the user asked for this region; with the
+                     * built-in default (every self-hosted tailnet without
+                     * that region) it is the expected outcome. */
+                    if (ml->config.preferred_derp_region) {
+                        ESP_LOGW(TAG, "Home DERP region %u not in DERPMap — using region %u (%s)",
+                                 ml->derp_home_region, ml->derp_regions[i].region_id, derp_host);
+                    } else {
+                        ESP_LOGI(TAG, "Home DERP region %u (built-in default) not in DERPMap — using region %u (%s)",
+                                 ml->derp_home_region, ml->derp_regions[i].region_id, derp_host);
+                    }
                     ml->derp_home_region = ml->derp_regions[i].region_id;
                     region_in_map = true;
                     break;
