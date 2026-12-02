@@ -10,6 +10,17 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Fixed
+
+Edge cases in how the home DERP region is chosen when the control plane marks a region as "not to be used as a home region" ([#92](https://github.com/Csontikka/esphome-tailscale/issues/92)). They only show with a DERP map that uses that mark (a custom map on Headscale, or Tailscale taking a region out of rotation), and none of them broke the connection.
+
+- **With `netcheck_override` on, a home region that the control plane newly marks that way is left at once.** Two things kept the device on it. The latency measurement is reused for 30 minutes while the DERP map is unchanged, and "unchanged" did not look at the mark (nor at a relay node turning STUN-only, or a changed relay port). And once a fresh measurement did run, the region in use was still kept unless another one was clearly faster. Now the change triggers a new measurement and the device moves to the fastest region that may be used.
+- **When the home region is not in the DERP map, the replacement is no longer a region carrying that mark** as long as the map has another usable one.
+
+### Changed
+
+- **`Home DERP region 4 (built-in default) not in DERPMap — using region N` is now logged as information, not as a warning.** On a self-hosted control plane that has only its own relay region this happens at every start and is the expected outcome. With `derp_region` set it stays a warning, because then the region you asked for is missing.
+
 ## [0.5.36] — 2026-12-01
 
 ### Fixed

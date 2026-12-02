@@ -2401,14 +2401,19 @@ static bool derp_map_finish(microlink_t *ml) {
          * Headscale). The netcheck runs on this task and holds the stream
          * for its whole sweep, so an unchanged map within half an hour
          * reuses the last measurement - a changed one (regions added or
-         * removed, node hostnames) still gets a fresh sweep. */
+         * removed, a region newly marked Avoid, node hostnames, ports or the
+         * STUN-only flag) still gets a fresh sweep: all of these decide
+         * which region the sweep may pick. */
         uint32_t fp = 2166136261u;
         for (int r = 0; r < ml->derp_region_count; r++) {
             const ml_derp_region_t *reg = &ml->derp_regions[r];
             fp = (fp ^ reg->region_id) * 16777619u;
+            fp = (fp ^ (reg->avoid ? 1u : 0u)) * 16777619u;
             for (int j = 0; j < reg->node_count; j++) {
                 for (const char *c = reg->nodes[j].hostname; *c; c++) fp = (fp ^ (uint8_t)*c) * 16777619u;
                 fp = (fp ^ reg->nodes[j].stun_port) * 16777619u;
+                fp = (fp ^ reg->nodes[j].derp_port) * 16777619u;
+                fp = (fp ^ (reg->nodes[j].stun_only ? 1u : 0u)) * 16777619u;
             }
         }
         uint64_t now_ms = ml_get_time_ms();
@@ -2447,10 +2452,14 @@ static bool derp_map_finish(microlink_t *ml) {
         } else if (measured > 0 && measured != cur) {
             /* Look up RTTs from ml->derp_rtt_ms (aligned with derp_regions[]). */
             uint16_t measured_rtt = 0, cur_rtt = 0;
-            bool cur_in_map = false;
+            bool cur_in_map = false, cur_avoid = false;
             for (int r = 0; r < ml->derp_region_count; r++) {
                 if (ml->derp_regions[r].region_id == measured) measured_rtt = ml->derp_rtt_ms[r];
-                if (ml->derp_regions[r].region_id == cur) { cur_rtt = ml->derp_rtt_ms[r]; cur_in_map = true; }
+                if (ml->derp_regions[r].region_id == cur) {
+                    cur_rtt = ml->derp_rtt_ms[r];
+                    cur_in_map = true;
+                    cur_avoid = ml->derp_regions[r].avoid;
+                }
             }
             /* The rule of the reference client (net/netcheck,
              * addReportHistoryAndSetPreferredDERP). The first pick takes the
@@ -2461,13 +2470,19 @@ static bool derp_map_finish(microlink_t *ml) {
             bool first_pick = !ml->netcheck_home_picked;
             /* A region the control plane has dropped from the map is gone even
              * while the old relay connection is still open: peers can no longer
-             * look it up, so it must not hold the home region. */
-            bool cur_reachable = cur_in_map && (cur_rtt > 0 || ml->derp.connected);
+             * look it up, so it must not hold the home region.
+             * The same goes for one the control plane now marks Avoid ("not
+             * as a home region"): the sweep no longer offers it, and being
+             * the region in use must not keep it either (#92). */
+            bool cur_reachable = cur_in_map && !cur_avoid && (cur_rtt > 0 || ml->derp.connected);
             uint32_t min_gain = ml->config.netcheck_override_threshold_ms;
             if (first_pick || !ml_netcheck_keep_current(cur_rtt, measured_rtt, cur_reachable, min_gain)) {
                 if (first_pick) {
                     ESP_LOGI(TAG, "Netcheck override: first pick, home DERP %u (%ums) -> %u (%ums), the fastest region",
                              cur, cur_rtt, measured, measured_rtt);
+                } else if (cur_avoid) {
+                    ESP_LOGI(TAG, "Netcheck override: home DERP %u is now marked not to be used as a home region -> %u (%ums)",
+                             cur, measured, measured_rtt);
                 } else if (!cur_reachable) {
                     ESP_LOGI(TAG, "Netcheck override: home DERP %u did not answer -> %u (%ums)",
                              cur, measured, measured_rtt);

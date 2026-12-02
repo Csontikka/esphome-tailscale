@@ -210,8 +210,15 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     /* A configured region is the home region from the start. Left at 0 it was
      * seeded from the control plane's echo of the PreferredDERP an earlier
      * boot had sent (Node.HomeDERP), so a newly configured region never took
-     * effect on a node that had already registered with another one. */
-    if (ml->config.preferred_derp_region) ml->derp_home_region = ml->config.preferred_derp_region;
+     * effect on a node that had already registered with another one.
+     * The same holds with no region configured and the latency check off:
+     * the home region is then the built-in default, not the region an
+     * earlier boot (with the latency check on, or another region configured)
+     * had announced. Only with the latency check on is it left at 0, so the
+     * echo can stand in until the first measurement. */
+    if (ml->config.preferred_derp_region || !ml->config.netcheck_override_enabled) {
+        ml->derp_home_region = ml->derp_region_default;
+    }
 
     ml->state = ML_STATE_IDLE;
     ml->register_user_id = -1;        /* "no RegisterResponse yet" */
