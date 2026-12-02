@@ -2411,6 +2411,7 @@ static bool derp_map_finish(microlink_t *ml) {
             fp = (fp ^ (reg->avoid ? 1u : 0u)) * 16777619u;
             for (int j = 0; j < reg->node_count; j++) {
                 for (const char *c = reg->nodes[j].hostname; *c; c++) fp = (fp ^ (uint8_t)*c) * 16777619u;
+                fp = (fp ^ 0xFFu) * 16777619u;   /* end of hostname */
                 fp = (fp ^ reg->nodes[j].stun_port) * 16777619u;
                 fp = (fp ^ reg->nodes[j].derp_port) * 16777619u;
                 fp = (fp ^ (reg->nodes[j].stun_only ? 1u : 0u)) * 16777619u;
@@ -2452,13 +2453,13 @@ static bool derp_map_finish(microlink_t *ml) {
         } else if (measured > 0 && measured != cur) {
             /* Look up RTTs from ml->derp_rtt_ms (aligned with derp_regions[]). */
             uint16_t measured_rtt = 0, cur_rtt = 0;
-            bool cur_in_map = false, cur_avoid = false;
+            bool cur_in_map = false, cur_usable = true;
             for (int r = 0; r < ml->derp_region_count; r++) {
                 if (ml->derp_regions[r].region_id == measured) measured_rtt = ml->derp_rtt_ms[r];
                 if (ml->derp_regions[r].region_id == cur) {
                     cur_rtt = ml->derp_rtt_ms[r];
                     cur_in_map = true;
-                    cur_avoid = ml->derp_regions[r].avoid;
+                    cur_usable = ml_netcheck_region_can_be_home(&ml->derp_regions[r]);
                 }
             }
             /* The rule of the reference client (net/netcheck,
@@ -2471,17 +2472,18 @@ static bool derp_map_finish(microlink_t *ml) {
             /* A region the control plane has dropped from the map is gone even
              * while the old relay connection is still open: peers can no longer
              * look it up, so it must not hold the home region.
-             * The same goes for one the control plane now marks Avoid ("not
-             * as a home region"): the sweep no longer offers it, and being
-             * the region in use must not keep it either (#92). */
-            bool cur_reachable = cur_in_map && !cur_avoid && (cur_rtt > 0 || ml->derp.connected);
+             * The same goes for one that may no longer be a home region -
+             * the control plane now marks it Avoid, or its nodes have become
+             * STUN-only: the sweep no longer offers it, and being the region
+             * in use must not keep it either (#92). */
+            bool cur_reachable = cur_in_map && cur_usable && (cur_rtt > 0 || ml->derp.connected);
             uint32_t min_gain = ml->config.netcheck_override_threshold_ms;
             if (first_pick || !ml_netcheck_keep_current(cur_rtt, measured_rtt, cur_reachable, min_gain)) {
                 if (first_pick) {
                     ESP_LOGI(TAG, "Netcheck override: first pick, home DERP %u (%ums) -> %u (%ums), the fastest region",
                              cur, cur_rtt, measured, measured_rtt);
-                } else if (cur_avoid) {
-                    ESP_LOGI(TAG, "Netcheck override: home DERP %u is now marked not to be used as a home region -> %u (%ums)",
+                } else if (!cur_usable) {
+                    ESP_LOGI(TAG, "Netcheck override: home DERP %u may no longer be a home region (marked Avoid, or no relay node) -> %u (%ums)",
                              cur, measured, measured_rtt);
                 } else if (!cur_reachable) {
                     ESP_LOGI(TAG, "Netcheck override: home DERP %u did not answer -> %u (%ums)",

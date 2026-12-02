@@ -838,10 +838,16 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
                         ESP_LOGW(TAG, "Home DERP region %u not in DERPMap — using region %u (%s)",
                                  ml->derp_home_region, ml->derp_regions[i].region_id, derp_host);
                     } else {
-                        ESP_LOGI(TAG, "Home DERP region %u (built-in default) not in DERPMap — using region %u (%s)",
-                                 ml->derp_home_region, ml->derp_regions[i].region_id, derp_host);
+                        ESP_LOGI(TAG, "Home DERP region %u%s not in DERPMap — using region %u (%s)",
+                                 ml->derp_home_region,
+                                 ml->derp_home_region == ML_DERP_REGION ? " (built-in default)" : "",
+                                 ml->derp_regions[i].region_id, derp_host);
                     }
                     ml->derp_home_region = ml->derp_regions[i].region_id;
+                    /* Peers look the node up in the region it announces: send
+                     * the new one with the next Hostinfo instead of waiting
+                     * for an endpoint change to carry it. */
+                    ml->netinfo_dirty = true;
                     region_in_map = true;
                     break;
                 }
