@@ -2388,7 +2388,8 @@ static void derp_map_add_region(microlink_t *ml, cJSON *region_obj) {
 static bool derp_map_finish(microlink_t *ml) {
     ESP_LOGI(TAG, "DERPMap: parsed %d regions", ml->derp_region_count);
 
-    /* Netcheck: measure RTT to every known DERP region via STUN.
+    /* Netcheck: measure RTT to every known DERP region via STUN (only with
+     * netcheck_override_enabled - without it nothing reads the result).
      * Whether we then override the control-plane HomeDERP is gated
      * by two policy knobs (microlink_config_t):
      *   netcheck_override_enabled  — kill switch
@@ -2419,7 +2420,16 @@ static bool derp_map_finish(microlink_t *ml) {
         }
         uint64_t now_ms = ml_get_time_ms();
         uint16_t measured;
-        if (ml->derp_region_count == 1) {
+        if (!ml->config.netcheck_override_enabled) {
+            /* Without the override nothing reads the measurement: the home
+             * region is derp_region or the built-in default, and the per-region
+             * latencies are only exposed by microlink_get_derp_rtts(), which
+             * the component does not call (the public endpoint comes
+             * from the STUN probe of the coordination task, not from this
+             * sweep). Skip it - one STUN probe per region on every connect,
+             * a few seconds at boot. */
+            measured = 0;
+        } else if (ml->derp_region_count == 1) {
             /* One region (a self-hosted control plane with its embedded
              * relay): there is nothing to choose between, and its STUN port
              * is often not reachable at all - the sweep then ran its whole
@@ -2448,7 +2458,7 @@ static bool derp_map_finish(microlink_t *ml) {
         uint16_t cur = ml->derp_home_region ? ml->derp_home_region : cp;
 
         if (!ml->config.netcheck_override_enabled) {
-            ESP_LOGI(TAG, "Netcheck override disabled by config — home DERP stays %u (%s)", cur,
+            ESP_LOGI(TAG, "Netcheck override disabled by config — no latency check, home DERP stays %u (%s)", cur,
                      ml->config.preferred_derp_region ? "set in config" : "built-in default");
         } else if (measured > 0 && measured != cur) {
             /* Look up RTTs from ml->derp_rtt_ms (aligned with derp_regions[]). */
