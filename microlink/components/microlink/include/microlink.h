@@ -338,15 +338,16 @@ typedef struct {
 } microlink_task_states_t;
 void microlink_get_task_states(const microlink_t *ml, microlink_task_states_t *out);
 
-/* DERP region RTT snapshot, one entry per region that responded to the
- * last netcheck. rtt_ms = 0 means the region was probed but timed out. */
+/* DERP region RTT snapshot, one entry per region in the DERP map.
+ * rtt_ms = 0 means no answer, or not measured: the netcheck runs only with
+ * netcheck_override_enabled and more than one region in the map. */
 typedef struct {
     uint16_t region_id;
     uint16_t rtt_ms;
 } microlink_derp_rtt_t;
 
 /* Fills `out` with up to `max` entries, ordered by ascending RTT. Returns
- * the number written (0 if no netcheck has run yet). */
+ * the number written (0 before the first DERP map). */
 int microlink_get_derp_rtts(const microlink_t *ml, microlink_derp_rtt_t *out, int max);
 
 /* WireGuard TX path diagnostics. copyfree: encrypt in place in the outgoing SPIRAM pbuf

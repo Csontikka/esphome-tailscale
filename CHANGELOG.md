@@ -10,6 +10,14 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Changed
+
+- **Without `netcheck_override` the device no longer measures the latency to every DERP region** ([#87](https://github.com/Csontikka/esphome-tailscale/issues/87)). With `derp_region` set, or with neither option set, the home region is fixed and the measured latencies were not used; the device now connects a few seconds sooner (about 4 s on an ESP32-S3), and the log no longer lists a STUN probe to every region. With `netcheck_override: true` the measurement runs as before.
+
+### Fixed
+
+- **The NAT type is no longer reported as symmetric after every start on Tailscale.** The latency measurement stored the public IP address it saw without a port, so the answer of the real STUN probe looked like a second, different mapping: the log said `Symmetric NAT detected: port 0 vs N` on any network, the control plane was told for the rest of the run that the mapping varies by destination, and the first endpoint sent to the control plane and to the peers was the public IP with the local port. A control plane with a single relay region (Headscale with its embedded relay) was not affected. The measurement no longer records an address; the public endpoint comes from the STUN probe sent from the socket that carries the traffic. The NAT type is now decided as intended, by comparing the answers of two STUN servers.
+
 ## [0.5.37] — 2026-12-02
 
 ### Fixed

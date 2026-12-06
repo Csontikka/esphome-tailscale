@@ -158,33 +158,14 @@ static void drain_replies(microlink_t *ml, int sock, struct nc_probe *probes, in
             ESP_LOGI(TAG, "region %d RTT=%lu ms (sample %u, best %lu ms)", probes[i].region_id,
                      (unsigned long)(rtt / 1000), probes[i].samples, (unsigned long)(probes[i].rtt_us / 1000));
 
-            /* Walk TLVs for XOR-MAPPED-ADDRESS (type 0x0020). RFC 5389:
-             * value = reserved(1) | family(1) | x-port(2) | x-addr(4 or 16),
-             * X-bytes XORed with the magic cookie 0x2112A442. */
-            if (ml->stun_public_ip == 0) {
-                size_t pos = 20;
-                while (pos + 4 <= (size_t)n) {
-                    uint16_t atype = ((uint16_t)buf[pos] << 8) | buf[pos + 1];
-                    uint16_t alen  = ((uint16_t)buf[pos + 2] << 8) | buf[pos + 3];
-                    pos += 4;
-                    if (pos + alen > (size_t)n) break;
-                    if (atype == 0x0020 && alen >= 8 && buf[pos + 1] == 0x01) {
-                        uint8_t a = buf[pos + 4] ^ 0x21;
-                        uint8_t b = buf[pos + 5] ^ 0x12;
-                        uint8_t c = buf[pos + 6] ^ 0xA4;
-                        uint8_t d = buf[pos + 7] ^ 0x42;
-                        ml->stun_public_ip =
-                            ((uint32_t)a << 24) | ((uint32_t)b << 16) |
-                            ((uint32_t)c << 8)  |  (uint32_t)d;
-                        char ip_str[16];
-                        microlink_ip_to_str(ml->stun_public_ip, ip_str);
-                        ESP_LOGI(TAG, "STUN public IP: %s (from region %d)",
-                                 ip_str, probes[i].region_id);
-                        break;
-                    }
-                    pos += (alen + 3U) & ~3U;
-                }
-            }
+            /* The mapped address of this probe is not recorded: the probe
+             * goes out from a socket of its own, so the port says nothing
+             * about the DISCO socket's mapping. Recording only the IP made
+             * the first answer of the real STUN probe look like a second,
+             * differently mapped one ("Symmetric NAT detected: port 0 vs
+             * N") and sent the public IP with the local port as the first
+             * endpoint. The STUN probe of the coordination task, sent from
+             * the DISCO socket, is the one that learns the endpoint. */
             break;
         }
     }
