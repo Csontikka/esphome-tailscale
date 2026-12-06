@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.38] — 2026-12-06
+
 ### Changed
 
 - **Without `netcheck_override` the device no longer measures the latency to every DERP region** ([#87](https://github.com/Csontikka/esphome-tailscale/issues/87)). With `derp_region` set, or with neither option set, the home region is fixed and the measured latencies were not used; the device now connects a few seconds sooner (about 4 s on an ESP32-S3), and the log no longer lists a STUN probe to every region. With `netcheck_override: true` the measurement runs as before.
