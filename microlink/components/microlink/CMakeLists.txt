@@ -37,7 +37,8 @@ set(REQUIRES
 # ESP-IDF 6 dropped the bundled cJSON (`json`); it comes from the component
 # registry as espressif/cjson (declared in idf_component.yml for IDF >= 6).
 if(IDF_VERSION_MAJOR GREATER_EQUAL 6)
-    list(APPEND REQUIRES espressif__cjson)
+    # The legacy `driver` shim no longer forwards UART/GPIO headers on IDF 6.
+    list(APPEND REQUIRES espressif__cjson esp_driver_uart esp_driver_gpio)
 else()
     list(APPEND REQUIRES json)
 endif()

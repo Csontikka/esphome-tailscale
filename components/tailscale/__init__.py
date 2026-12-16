@@ -22,6 +22,18 @@ DEPENDENCIES = ["esp32"]
 AUTO_LOAD = ["binary_sensor", "text_sensor", "sensor", "button", "switch", "text"]
 
 
+def _idf_at_least_6():
+    """True when building on ESP-IDF 6 or later (mbedTLS 4)."""
+    try:
+        from esphome.components.esp32 import idf_version
+    except ImportError:  # older ESPHome: ESP-IDF 5 only
+        return False
+    try:
+        return idf_version() >= cv.Version(6, 0, 0)
+    except (KeyError, AttributeError):
+        return False
+
+
 def _validate_network(config):
     """Validate that either wifi or ethernet is configured."""
     import esphome.core as core
@@ -199,8 +211,10 @@ async def to_code(config):
     add_idf_sdkconfig_option("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL", True)
     add_idf_sdkconfig_option("CONFIG_MBEDTLS_CHACHAPOLY_C", True)
     add_idf_sdkconfig_option("CONFIG_MBEDTLS_CHACHA20_C", True)
-    add_idf_sdkconfig_option("CONFIG_MBEDTLS_POLY1305_C", True)
-    add_idf_sdkconfig_option("CONFIG_MBEDTLS_HKDF_C", True)
+    if not _idf_at_least_6():
+        # Gone in ESP-IDF 6 (mbedTLS 4 / PSA): Poly1305 comes with CHACHAPOLY_C.
+        add_idf_sdkconfig_option("CONFIG_MBEDTLS_POLY1305_C", True)
+        add_idf_sdkconfig_option("CONFIG_MBEDTLS_HKDF_C", True)
 
     # ESPHome defaults CONFIG_LOG_MAXIMUM_LEVEL to ERROR (1), which compiles
     # out all ESP_LOGI/ESP_LOGW calls at the preprocessor level. Raise to INFO
