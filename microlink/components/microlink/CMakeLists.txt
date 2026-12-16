@@ -28,12 +28,19 @@ set(REQUIRES
     esp_timer
     lwip
     mbedtls
-    json
     driver
     esp_driver_tsens
     esp_http_server
     esp-tls
 )
+
+# ESP-IDF 6 dropped the bundled cJSON (`json`); it comes from the component
+# registry as espressif/cjson (declared in idf_component.yml for IDF >= 6).
+if(IDF_VERSION_MAJOR GREATER_EQUAL 6)
+    list(APPEND REQUIRES espressif__cjson)
+else()
+    list(APPEND REQUIRES json)
+endif()
 
 idf_component_register(
     SRCS ${SRCS}

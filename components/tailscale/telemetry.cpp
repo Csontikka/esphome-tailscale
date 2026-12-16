@@ -16,7 +16,13 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "tailscale.h"
+#include "mbedtls/build_info.h"
+#if MBEDTLS_VERSION_MAJOR >= 4
+// mbedTLS 4 (ESP-IDF 6): the SHA-256 module is private; use PSA.
+#include "psa/crypto.h"
+#else
 #include "mbedtls/sha256.h"
+#endif
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -37,6 +43,18 @@ namespace esphome {
 namespace tailscale {
 
 static const char *const TAG = "tailscale.telemetry";
+
+// SHA-256 on both mbedTLS 3 (ESP-IDF 5) and mbedTLS 4 (ESP-IDF 6)
+static void tlm_sha256(const uint8_t *in, size_t len, uint8_t out[32]) {
+#if MBEDTLS_VERSION_MAJOR >= 4
+  size_t olen = 0;
+  if (psa_crypto_init() != PSA_SUCCESS ||
+      psa_hash_compute(PSA_ALG_SHA_256, in, len, out, 32, &olen) != PSA_SUCCESS || olen != 32)
+    memset(out, 0, 32);
+#else
+  mbedtls_sha256(in, len, out, 0);
+#endif
+}
 
 #define TLM_NVS_NAMESPACE   "tailscale"      /* shared with the component */
 #define TLM_NVS_BOOT_CNT    "tm_boot"
@@ -66,7 +84,7 @@ static void compute_device_hash() {
   memcpy(input + 6, salt, sizeof(salt) - 1);
 
   uint8_t digest[32];
-  mbedtls_sha256(input, sizeof(input), digest, 0);
+  tlm_sha256(input, sizeof(input), digest);
   for (int i = 0; i < 8; i++) snprintf(s_device_hash + i * 2, 3, "%02x", digest[i]);
   s_device_hash[16] = 0;
 
@@ -79,7 +97,7 @@ static void compute_device_hash() {
   memcpy(cin, salt, sizeof(salt) - 1);
   memcpy(cin + sizeof(salt) - 1, s_device_hash, 16);
   uint8_t cdig[32];
-  mbedtls_sha256(cin, sizeof(cin), cdig, 0);
+  tlm_sha256(cin, sizeof(cin), cdig);
   snprintf(s_device_hash + 16, 3, "%02x", cdig[0]);
   s_device_hash[18] = 0;
 }

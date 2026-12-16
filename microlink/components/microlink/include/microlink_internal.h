@@ -24,8 +24,14 @@
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "mbedtls/ssl.h"
+/* mbedTLS 4 (ESP-IDF 6) removed the legacy entropy/CTR_DRBG API: TLS draws its
+ * randomness from PSA, so the DERP connection keeps its own RNG only on
+ * mbedTLS 3 (ESP-IDF 5). MBEDTLS_VERSION_MAJOR comes from build_info.h via ssl.h. */
+#if MBEDTLS_VERSION_MAJOR < 4
+#define ML_MBEDTLS_LEGACY_RNG 1
 #include "mbedtls/entropy.h"
 #include "mbedtls/ctr_drbg.h"
+#endif
 #include "esp_heap_caps.h"
 /* Forward-declare esp_tls_t so we can hold a pointer without pulling in
  * the full esp_tls.h header (esp-tls REQUIRES added in CMakeLists). */
@@ -517,8 +523,10 @@ typedef struct {
     int sockfd;                     /* Raw TCP socket */
     mbedtls_ssl_context ssl;        /* TLS context (owned exclusively by DERP I/O task) */
     mbedtls_ssl_config ssl_conf;
+#ifdef ML_MBEDTLS_LEGACY_RNG
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context ctr_drbg;
+#endif
     bool connected;
     volatile bool rx_parked;        /* reader sets true when NOT touching the ssl context */
     uint64_t last_recv_ms;          /* For keepalive watchdog */

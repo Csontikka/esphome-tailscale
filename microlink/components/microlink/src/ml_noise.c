@@ -17,8 +17,15 @@
 #include "microlink_internal.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "mbedtls/build_info.h"
+#if MBEDTLS_VERSION_MAJOR >= 4
+/* mbedTLS 4 (ESP-IDF 6): the ChaCha20-Poly1305 module is private; use PSA AEAD.
+ * CONFIG_MBEDTLS_CHACHAPOLY_C maps to PSA_WANT_ALG_CHACHA20_POLY1305. */
+#include "psa/crypto.h"
+#else
 #include "mbedtls/chacha20.h"
 #include "mbedtls/chachapoly.h"
+#endif
 #include <string.h>
 
 static const char *TAG = "ml_noise";
@@ -149,6 +156,22 @@ static void noise_mix_key(uint8_t ck[32], uint8_t k[32], const uint8_t *dh_outpu
  * ChaCha20-Poly1305 AEAD (Noise uses 64-bit nonce, padded to 96-bit)
  * ========================================================================== */
 
+#if MBEDTLS_VERSION_MAJOR >= 4
+/* Volatile PSA key for one ChaCha20-Poly1305 operation (caller destroys it).
+ * psa_crypto_init() is idempotent; ESP-IDF 6 also runs it at boot. */
+static int ml_psa_chachapoly_key(const uint8_t *key, psa_key_id_t *kid) {
+    if (psa_crypto_init() != PSA_SUCCESS) return -1;
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_ENCRYPT | PSA_KEY_USAGE_DECRYPT);
+    psa_set_key_algorithm(&attr, PSA_ALG_CHACHA20_POLY1305);
+    psa_set_key_type(&attr, PSA_KEY_TYPE_CHACHA20);
+    psa_set_key_bits(&attr, 256);
+    psa_status_t st = psa_import_key(&attr, key, 32, kid);
+    psa_reset_key_attributes(&attr);
+    return st == PSA_SUCCESS ? 0 : -1;
+}
+#endif
+
 static int chacha20poly1305_encrypt(const uint8_t *key, uint64_t nonce,
                                       const uint8_t *ad, size_t ad_len,
                                       const uint8_t *plaintext, size_t pt_len,
@@ -167,17 +190,28 @@ static int chacha20poly1305_encrypt(const uint8_t *key, uint64_t nonce,
     nonce_bytes[10] = (nonce >> 8) & 0xFF;
     nonce_bytes[11] = nonce & 0xFF;
 
+    /* ciphertext layout: encrypted_data(pt_len) + tag(16) */
+#if MBEDTLS_VERSION_MAJOR >= 4
+    psa_key_id_t kid;
+    if (ml_psa_chachapoly_key(key, &kid) != 0) return -1;
+    size_t olen = 0;
+    psa_status_t st = psa_aead_encrypt(kid, PSA_ALG_CHACHA20_POLY1305,
+                nonce_bytes, sizeof(nonce_bytes), ad, ad_len,
+                plaintext, pt_len, ciphertext, pt_len + 16, &olen);
+    psa_destroy_key(kid);
+    return (st == PSA_SUCCESS && olen == pt_len + 16) ? 0 : -1;
+#else
     mbedtls_chachapoly_context ctx;
     mbedtls_chachapoly_init(&ctx);
     mbedtls_chachapoly_setkey(&ctx, key);
 
-    /* ciphertext layout: encrypted_data(pt_len) + tag(16) */
     int ret = mbedtls_chachapoly_encrypt_and_tag(&ctx,
                 pt_len, nonce_bytes, ad, ad_len,
                 plaintext, ciphertext, ciphertext + pt_len);
 
     mbedtls_chachapoly_free(&ctx);
     return ret;
+#endif
 }
 
 static int chacha20poly1305_decrypt(const uint8_t *key, uint64_t nonce,
@@ -201,6 +235,17 @@ static int chacha20poly1305_decrypt(const uint8_t *key, uint64_t nonce,
     size_t payload_len = ct_len - 16;
     const uint8_t *tag = ciphertext + payload_len;
 
+#if MBEDTLS_VERSION_MAJOR >= 4
+    (void) tag;  /* PSA takes ciphertext||tag in one buffer */
+    psa_key_id_t kid;
+    if (ml_psa_chachapoly_key(key, &kid) != 0) return -1;
+    size_t olen = 0;
+    psa_status_t st = psa_aead_decrypt(kid, PSA_ALG_CHACHA20_POLY1305,
+                nonce_bytes, sizeof(nonce_bytes), ad, ad_len,
+                ciphertext, ct_len, plaintext, payload_len, &olen);
+    psa_destroy_key(kid);
+    return (st == PSA_SUCCESS && olen == payload_len) ? 0 : -1;
+#else
     mbedtls_chachapoly_context ctx;
     mbedtls_chachapoly_init(&ctx);
     mbedtls_chachapoly_setkey(&ctx, key);
@@ -211,6 +256,7 @@ static int chacha20poly1305_decrypt(const uint8_t *key, uint64_t nonce,
 
     mbedtls_chachapoly_free(&ctx);
     return ret;
+#endif
 }
 
 /* ============================================================================
