@@ -621,8 +621,9 @@ Accepted forms:
 - `/machine/register` over HTTP/2 — the node receives its tailnet IP from Headscale and appears in `headscale nodes list` (typically `100.64.0.1` on a fresh install).
 - The streaming `/machine/map` long-poll stays open and delivers delta `MapResponse` chunks in response to each periodic endpoint update, so the node stays "online" in Headscale between STUN re-probes.
 
-**One more thing to watch for:**
+**Things to watch for:**
 
+- **Use Headscale 0.29.8 or newer if any device on the tailnet runs Tailscale 1.106 or newer.** Older Headscale versions tell each node the wrong capability version for its peers, so a 1.106+ client takes this device for a newer client and starts a hybrid (post-quantum) WireGuard handshake that it cannot answer; according to the Headscale release notes, that client then cannot reach the device. Headscale 0.29.8 fixed this ([juanfont/headscale#3724](https://github.com/juanfont/headscale/pull/3724)). Verified: Headscale 0.29.8 with a Tailscale 1.106.6 client, direct connection both ways. Tailscale SaaS is not affected.
 - **Auth keys come from the coordinator that issues them.** A Tailscale SaaS `tskey-auth-...` will not work against Headscale, and vice versa. Generate the key on the same coordinator you will connect to. Headscale / Headplane generates keys with a `hskey-auth-...` prefix (older CLI versions may output raw hex).
 - **Switching between Tailscale SaaS and Headscale** (or vice versa) requires both a new `login_server` value in the YAML and a matching auth key. The auth key can be changed at runtime via the **VPN Auth Key Override** entity in HA — no reflash needed for the key itself. However, changing `login_server` requires a YAML edit and reflash.
 
