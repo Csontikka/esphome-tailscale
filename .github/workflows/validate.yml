@@ -9,6 +9,7 @@ on:
       - 'microlink/**'
       - 'example.yaml'
       - 'example-dev.yaml'
+      - '.github/workflows/validate.yml'
   pull_request:
     branches: [main]
     paths:
@@ -17,6 +18,8 @@ on:
       - 'microlink/**'
       - 'example.yaml'
       - 'example-dev.yaml'
+      - '.github/workflows/validate.yml'
+  workflow_dispatch:
 
 jobs:
   validate:
