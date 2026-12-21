@@ -6,6 +6,9 @@ esp32:
   board: esp32-s3-devkitc-1
   framework:
     type: esp-idf
+    # ESPHome 2026.12+ defaults to ESP-IDF 6, which this component does not
+    # support yet. Pin ESP-IDF 5.5 (remove once ESP-IDF 6 is supported).
+    version: 5.5.6
     sdkconfig_options:
       # CONFIG_LOG_MAXIMUM_LEVEL_INFO and CONFIG_LOG_TAG_LEVEL_IMPL are now
       # set by the tailscale component __init__.py for all builds.
