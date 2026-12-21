@@ -8,10 +8,14 @@ from esphome.const import (
 from esphome.components.esp32 import (
     add_idf_component,
     add_idf_sdkconfig_option,
-    idf_version,
     include_builtin_idf_component,
 )
 from esphome.components import binary_sensor, text_sensor, sensor
+
+try:
+    from esphome.components.esp32 import idf_version
+except ImportError:  # ESPHome before 2026.4: always ESP-IDF 5, nothing to check
+    idf_version = None
 
 CODEOWNERS = ["@esphome-tailscale"]
 DEPENDENCIES = ["esp32"]
@@ -34,9 +38,12 @@ def _validate_network(config):
 def _validate_idf_version(config):
     """ESP-IDF 6 is not supported yet: microlink uses mbedTLS APIs that IDF 6
     (mbedTLS 4) removed. ESPHome 2026.12 builds with IDF 6 by default."""
-    if idf_version() >= cv.Version(6, 0, 0):
+    if idf_version is None:
+        return config
+    version = idf_version()
+    if version >= cv.Version(6, 0, 0):
         raise cv.Invalid(
-            f"The tailscale component does not support ESP-IDF {idf_version()} yet "
+            f"The tailscale component does not support ESP-IDF {version} yet "
             "(ESP-IDF 6 removed mbedTLS functions it uses). Pin ESP-IDF 5.5 under "
             "esp32: -> framework: with 'version: 5.5.6'. See the README "
             "(ESPHome 2026.12 and newer)."
