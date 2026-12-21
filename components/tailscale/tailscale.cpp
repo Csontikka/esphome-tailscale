@@ -761,16 +761,17 @@ void TailscaleComponent::publish_state_() {
       // If not found in peer list, construct from hostname + tailnet
       if (this->magicdns_sensor_->state.empty() || this->magicdns_sensor_->state == "unknown") {
         // Try to get tailnet domain from any peer's FQDN
-        if (count > 0) {
+        // The first peer in the table (a freed slot reports ESP_ERR_NOT_FOUND).
+        for (int i = 0; i < count; i++) {
           microlink_peer_info_t info;
-          if (microlink_get_peer_info(this->ml_, 0, &info) == ESP_OK) {
-            std::string fqdn(info.hostname);
-            auto dot = fqdn.find('.');
-            if (dot != std::string::npos) {
-              std::string domain = fqdn.substr(dot);  // .tailXXXXX.ts.net
-              this->magicdns_sensor_->publish_state(this->hostname_ + domain);
-            }
+          if (microlink_get_peer_info(this->ml_, i, &info) != ESP_OK) continue;
+          std::string fqdn(info.hostname);
+          auto dot = fqdn.find('.');
+          if (dot != std::string::npos) {
+            std::string domain = fqdn.substr(dot);  // .tailXXXXX.ts.net
+            this->magicdns_sensor_->publish_state(this->hostname_ + domain);
           }
+          break;
         }
       }
     }
@@ -919,12 +920,17 @@ void TailscaleComponent::publish_state_() {
     if (s->state != val) s->publish_state(val);
   };
   if (connected) {
-    int total = this->get_peer_count();
-    int online = 0, direct = 0, derp = 0;
+    // get_peer_count() is the slot high-water mark: a peer removed from a
+    // slot below it leaves a gap, which microlink_get_peer_info() reports as
+    // ESP_ERR_NOT_FOUND. Count only the peers that are in the table.
+    int slots = this->get_peer_count();
+    int total = 0, online = 0, direct = 0, derp = 0;
     if (this->ml_ != nullptr) {
-      for (int i = 0; i < total; i++) {
+      for (int i = 0; i < slots; i++) {
         microlink_peer_info_t info;
-        if (microlink_get_peer_info(this->ml_, i, &info) == ESP_OK && info.online) {
+        if (microlink_get_peer_info(this->ml_, i, &info) != ESP_OK) continue;
+        total++;
+        if (info.online) {
           online++;
           if (info.direct_path) direct++; else derp++;
         }

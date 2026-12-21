@@ -256,13 +256,52 @@ esp_err_t microlink_pin_wg_output_netif(microlink_t *ml, struct netif *upstream)
 int microlink_get_peer_count(const microlink_t *ml);
 
 /**
+ * @brief Number of full netmaps applied to the peer table by this instance
+ *
+ * 0 until the first netmap of the session is in the table: before that, the
+ * peers may be the NVS cache of an earlier session, which holds no routes.
+ */
+uint32_t microlink_netmaps_applied(const microlink_t *ml);
+
+/**
  * @brief Get peer info by index
  * @param ml Handle
  * @param index Peer index (0 to peer_count-1)
  * @param info Output peer info (copied)
- * @return ESP_OK if valid index
+ * @return ESP_OK if valid index, ESP_ERR_NOT_FOUND for a slot whose peer
+ *         was removed or evicted (callers skip it)
  */
 esp_err_t microlink_get_peer_info(const microlink_t *ml, int index, microlink_peer_info_t *info);
+
+/* A netmap peer kept without a peer-table slot (evicted, or refused while
+ * the table was full). It has no WireGuard tunnel; it is listed so a caller
+ * knows the routes it advertises, which the peer table does not show. */
+typedef struct {
+    uint32_t vpn_ip;            /* same representation as microlink_peer_info_t */
+    char     hostname[32];
+    bool     online;            /* netmap liveness, as last reported */
+    bool     is_exit_node;
+    uint8_t  subnet_route_count;
+    microlink_route_t subnet_routes[MICROLINK_MAX_PEER_ROUTES];
+} microlink_parked_peer_info_t;
+
+/**
+ * @brief Number of entries in the parked peer list (CONFIG_ML_PARKED_PEERS)
+ *
+ * Iterate 0..n-1 with microlink_get_parked_peer_info(); unused entries
+ * return ESP_ERR_NOT_FOUND. 0 when parking is turned off.
+ */
+int microlink_get_parked_peer_slots(const microlink_t *ml);
+
+/**
+ * @brief Get a parked peer by index
+ * @return ESP_OK, ESP_ERR_NOT_FOUND for an unused entry, ESP_ERR_INVALID_ARG
+ *
+ * The list is owned by the WireGuard manager task; like
+ * microlink_get_peer_info(), this reads it without a lock.
+ */
+esp_err_t microlink_get_parked_peer_info(const microlink_t *ml, int index,
+                                         microlink_parked_peer_info_t *info);
 
 /* Compact runtime diagnostic snapshot for status/web UI use. */
 typedef struct {

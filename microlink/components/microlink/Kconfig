@@ -48,6 +48,30 @@ menu "MicroLink V2 Configuration"
             Can also be set at runtime via the HTTP config server web UI.
             Leave empty to disable (all peers treated equally).
 
+    config ML_PARKED_PEERS
+        int "Netmap peers kept while they have no slot"
+        default 16 if SPIRAM
+        default 4
+        range 0 128
+        help
+            A netmap peer that gets no slot in the peer table (evicted, or
+            refused while the table was full) is kept in a small list, so a
+            PeersChangedPatch that brings it online can add it again. Each
+            entry uses 184 bytes, allocated in PSRAM when there is one, on
+            first use. 0 turns parking off: such a peer then waits for the
+            next full netmap.
+
+    config ML_DEFERRED_ADD_MAX
+        int "New peers held back to the end of a netmap list"
+        default 32 if SPIRAM
+        default 8
+        range 0 128
+        help
+            Within one MapResponse, a new peer that finds the peer table full
+            waits until the list's state changes and removals are applied.
+            Each entry is a 4-byte pointer; the update it points to is
+            already allocated. 0 adds new peers in list order, as before.
+
     config ML_NVS_MAX_PEERS
         int "Maximum cached peers in NVS"
         default 64

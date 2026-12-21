@@ -10,6 +10,11 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Fixed
+
+- **A peer that comes online is no longer left out when the peer table (`max_peers`) is full.** The slots used to stay with whoever got them first: peers restored from the device's cache at boot, peers that had gone offline long ago and peers removed from the tailnet kept the table full, so a peer that came online later was never added and the log said `Peer table full`. Now a peer removed from the tailnet frees its slot before new peers are added, and when the table is still full an online peer takes the slot of a peer that the control plane reports offline, or else of a cached peer that the control plane has not listed yet. A peer left without a slot is kept in a short waiting list: it is added when the control plane reports it online again, when a slot is freed, or when a peer in the table goes offline (a slot goes to the peer that waited for it most recently). The waiting list holds 16 peers on chips that support PSRAM (ESP32, ESP32-S3; also on boards without the PSRAM chip) and 4 on chips without PSRAM support (ESP32-C3, ESP32-C6), 184 bytes each, allocated the first time the table is full; when it is full, an offline peer is dropped from it first, and a dropped peer is added again with the next full peer list. A waiting peer that leaves the tailnet is dropped from the device's cache too. At boot the cache restores the most recently used peers first. Taken from the Csontikka/microlink fork.
+- **Peers removed from the tailnet no longer show up in the peer sensors.** A peer removed from a table slot below the last used one was still reported with its last online state, so `VPN Peers Online` / `Direct` / `DERP` could count it and the `peer_list` text sensor could list it. Now only the peers in the table are reported. Taken from the Csontikka/microlink fork (originally from tburman).
+
 ### Documentation
 - **README: with self-hosted Headscale, use 0.29.8 or newer if any device on the tailnet runs Tailscale 1.106 or newer.** Older Headscale versions make those clients try a hybrid (post-quantum) WireGuard handshake that this device cannot answer, so they cannot reach the device. Tailscale SaaS is not affected.
 

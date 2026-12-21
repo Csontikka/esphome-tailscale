@@ -31,6 +31,20 @@
 #define CONFIG_ML_JSON_BUFFER_SIZE_KB 64
 #endif
 #endif
+#ifndef CONFIG_ML_PARKED_PEERS
+#ifdef CONFIG_SPIRAM
+#define CONFIG_ML_PARKED_PEERS 16
+#else
+#define CONFIG_ML_PARKED_PEERS 4
+#endif
+#endif
+#ifndef CONFIG_ML_DEFERRED_ADD_MAX
+#ifdef CONFIG_SPIRAM
+#define CONFIG_ML_DEFERRED_ADD_MAX 32
+#else
+#define CONFIG_ML_DEFERRED_ADD_MAX 8
+#endif
+#endif
 #ifndef CONFIG_ML_NVS_MAX_PEERS
 #define CONFIG_ML_NVS_MAX_PEERS 64
 #endif

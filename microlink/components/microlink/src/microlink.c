@@ -751,6 +751,10 @@ esp_err_t microlink_rebind(microlink_t *ml) {
     return ESP_OK;
 }
 
+uint32_t microlink_netmaps_applied(const microlink_t *ml) {
+    return ml ? ml->netmaps_applied : 0;
+}
+
 int microlink_get_peer_count(const microlink_t *ml) {
     return ml ? ml->peer_count : 0;
 }
@@ -785,6 +789,9 @@ esp_err_t microlink_get_peer_info(const microlink_t *ml, int index, microlink_pe
         return ESP_ERR_INVALID_ARG;
     }
     const ml_peer_t *p = &ml->peers[index];
+    /* remove_peer() and the evictions only clear the flag of a slot below
+     * peer_count: its address and routes are no longer the peer's. */
+    if (!p->active) return ESP_ERR_NOT_FOUND;
     info->vpn_ip = p->vpn_ip;
     strncpy(info->hostname, p->hostname, sizeof(info->hostname) - 1);
     memcpy(info->public_key, p->public_key, 32);
@@ -803,6 +810,18 @@ esp_err_t microlink_get_peer_info(const microlink_t *ml, int index, microlink_pe
         info->subnet_routes[r] = p->subnet_routes[r];
     }
     return ESP_OK;
+}
+
+int microlink_get_parked_peer_slots(const microlink_t *ml) {
+    return ml ? ml_wg_mgr_parked_slots() : 0;
+}
+
+esp_err_t microlink_get_parked_peer_info(const microlink_t *ml, int index,
+                                         microlink_parked_peer_info_t *info) {
+    if (!ml || !info || index < 0 || index >= ml_wg_mgr_parked_slots()) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return ml_wg_mgr_parked_get(index, info) ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
 esp_err_t microlink_get_diag(const microlink_t *ml, microlink_diag_t *out) {
