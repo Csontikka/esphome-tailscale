@@ -73,6 +73,14 @@ Boards currently verified:
 
 - **ESPHome 2026.3.1** or newer — **2026.11.0 or newer is recommended if you use `web_server:`** ([why](#the-device-reboots-with-a-stack-overflow-in-task-httpd-has-been-detected))
 - **ESP-IDF framework** (not Arduino) — this is enforced automatically by the package
+- **ESP-IDF 5.x** — ESP-IDF 6 is not supported yet (it removed mbedTLS functions the WireGuard/Noise code uses). **ESPHome 2026.12 and newer build with ESP-IDF 6 by default**, so pin ESP-IDF 5.5 under `esp32:`; without it the config check stops with a message saying so:
+  ```yaml
+  esp32:
+    framework:
+      type: esp-idf
+      version: 5.5.6
+  ```
+  Older ESPHome versions already use ESP-IDF 5 and may not know `5.5.6` ("Framework version not recognized"): leave the `version:` line out there.
 - **Network connectivity — WiFi *or* Ethernet.** The component needs a network, not WiFi specifically; a `wifi:` or an `ethernet:` block (e.g. W5500 / LAN8720 boards such as the Waveshare ESP32-S3-ETH) both work. A config with neither is rejected at validation.
 - **Home Assistant** with the ESPHome integration enabled
 - A **Tailscale account** (or a self-hosted [Headscale](https://github.com/juanfont/headscale) instance)
