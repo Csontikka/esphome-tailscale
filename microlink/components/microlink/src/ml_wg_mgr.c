@@ -147,6 +147,17 @@ typedef struct {
 #define MAX_PENDING_PROBES 32
 static disco_probe_t pending_probes[MAX_PENDING_PROBES];
 
+/* A slot that changes hands: a PONG for a probe sent to the old peer must
+ * not be credited to the new one (it would set that peer's direct path to
+ * the old peer's address). */
+static void drop_probes_for_slot(int peer_idx) {
+    for (int i = 0; i < MAX_PENDING_PROBES; i++) {
+        if (pending_probes[i].active && pending_probes[i].peer_index == peer_idx) {
+            pending_probes[i].active = false;
+        }
+    }
+}
+
 /* ============================================================================
  * Base64 Key Encoding (wireguard-lwip API requires base64 keys)
  * ========================================================================== */
@@ -773,6 +784,339 @@ static void wg_register_peer(microlink_t *ml, ml_peer_t *p) {
         }
     }
 }
+
+/* One size for both tables: a microlink peer holds at most one WireGuard
+ * slot, and wg_peer_index is checked against WIREGUARD_MAX_PEERS. */
+_Static_assert(WIREGUARD_MAX_PEERS == ML_MAX_PEERS,
+               "WIREGUARD_MAX_PEERS must equal CONFIG_ML_MAX_PEERS");
+
+/* Parked peers (2026-12-21). The reference client keeps every netmap peer and
+ * narrows only the WireGuard configuration; the table here holds at most
+ * max_peers. A netmap peer without a slot -- evicted, or refused while the
+ * table was full -- used to be forgotten: when it came back online, the
+ * control plane said so in a PeersChangedPatch, which carries only the NodeID,
+ * and the patch was dropped as "unknown peer". The peer stayed out until the
+ * next full netmap, possibly for hours.
+ *
+ * Such a peer is now kept here. A patch for it updates the record, and
+ * Online=true runs it through add_peer() again (with eviction, if the table is
+ * full). A full "Peers" list drops the records of peers it no longer lists;
+ * PeersRemoved drops one. Owned by the wg_mgr task; allocated (PSRAM when
+ * there is one) on first use, reset when the task starts.
+ *
+ * The record holds only what a new add_peer() needs: IPv4 endpoints (up to
+ * ML_PARKED_ENDPOINTS), a hostname cut to 31 characters, the routes packed.
+ * 184 bytes instead of the 312 of a full update; the size is
+ * CONFIG_ML_PARKED_PEERS (16 with PSRAM, 4 without, 0 turns parking off). */
+#define ML_PARKED_MAX        CONFIG_ML_PARKED_PEERS
+#define ML_PARKED_ENDPOINTS  4
+
+typedef struct {
+    uint64_t node_id;           /* 0 = not known */
+    uint32_t vpn_ip;
+    uint32_t parked_ms;         /* ordering only; wraps after 49 days */
+    uint8_t  public_key[32];
+    uint8_t  disco_key[32];
+    char     hostname[32];
+    uint32_t ep_ip[ML_PARKED_ENDPOINTS];
+    uint32_t route_net[MICROLINK_MAX_PEER_ROUTES];
+    uint16_t ep_port[ML_PARKED_ENDPOINTS];
+    uint16_t derp_region;
+    uint8_t  route_len[MICROLINK_MAX_PEER_ROUTES];
+    uint8_t  endpoint_count;
+    uint8_t  route_count;
+    bool     used;
+    bool     seen;              /* listed in the current authoritative list */
+    bool     online;
+    bool     is_exit_node;
+} ml_parked_peer_t;
+
+static ml_parked_peer_t *s_parked;
+
+/* A warning that a large tailnet would repeat for many peers of every
+ * netmap: at most one per minute per kind, the rest at debug level. */
+#define ML_PEER_WARN_INTERVAL_MS 60000
+static bool peer_warn_due(uint32_t *last_ms) {
+    uint32_t now = (uint32_t)ml_get_time_ms();
+    if (*last_ms != 0 && now - *last_ms < ML_PEER_WARN_INTERVAL_MS) return false;
+    *last_ms = now ? now : 1;
+    return true;
+}
+static uint32_t s_warn_parked_full_ms;
+static uint32_t s_warn_table_full_ms;
+
+static bool parked_alloc(void) {
+    if (s_parked) return true;
+    if (ML_PARKED_MAX <= 0) return false;
+    s_parked = ml_psram_calloc(ML_PARKED_MAX, sizeof(ml_parked_peer_t));
+    return s_parked != NULL;
+}
+
+/* By public key, or by NodeID when the update has no key (a patch). */
+static int parked_find(const ml_peer_update_t *u) {
+    if (!s_parked) return -1;
+    static const uint8_t zero_key[32] = {0};
+    bool has_key = memcmp(u->public_key, zero_key, 32) != 0;
+    for (int i = 0; i < ML_PARKED_MAX; i++) {
+        const ml_parked_peer_t *e = &s_parked[i];
+        if (!e->used) continue;
+        if (has_key && memcmp(e->public_key, u->public_key, 32) == 0) return i;
+        if (u->has_node_id && u->node_id != 0 && e->node_id == u->node_id) return i;
+    }
+    return -1;
+}
+
+static void parked_set_endpoints(ml_parked_peer_t *r, const ml_peer_update_t *u) {
+    r->endpoint_count = 0;
+    for (int i = 0; i < u->endpoint_count && i < ML_MAX_ENDPOINTS &&
+                    r->endpoint_count < ML_PARKED_ENDPOINTS; i++) {
+        if (u->endpoints[i].is_ipv6) continue;
+        r->ep_ip[r->endpoint_count] = u->endpoints[i].ip;
+        r->ep_port[r->endpoint_count] = u->endpoints[i].port;
+        r->endpoint_count++;
+    }
+}
+
+static void parked_from_update(ml_parked_peer_t *r, const ml_peer_update_t *u) {
+    memset(r, 0, sizeof(*r));
+    r->node_id = u->has_node_id ? u->node_id : 0;
+    r->vpn_ip = u->vpn_ip;
+    memcpy(r->public_key, u->public_key, 32);
+    memcpy(r->disco_key, u->disco_key, 32);
+    strncpy(r->hostname, u->hostname, sizeof(r->hostname) - 1);
+    parked_set_endpoints(r, u);
+    r->route_count = u->subnet_route_count;
+    if (r->route_count > MICROLINK_MAX_PEER_ROUTES) r->route_count = MICROLINK_MAX_PEER_ROUTES;
+    for (int k = 0; k < r->route_count; k++) {
+        r->route_net[k] = u->subnet_routes[k].network;
+        r->route_len[k] = u->subnet_routes[k].prefix_len;
+    }
+    r->derp_region = u->derp_region;
+    r->online = u->has_online ? u->online : true;
+    r->is_exit_node = u->is_exit_node;
+}
+
+static void parked_from_peer(ml_parked_peer_t *r, const ml_peer_t *p) {
+    memset(r, 0, sizeof(*r));
+    r->node_id = p->node_id;
+    r->vpn_ip = p->vpn_ip;
+    memcpy(r->public_key, p->public_key, 32);
+    memcpy(r->disco_key, p->disco_key, 32);
+    strncpy(r->hostname, p->hostname, sizeof(r->hostname) - 1);
+    for (int i = 0; i < p->endpoint_count && i < ML_MAX_ENDPOINTS &&
+                    r->endpoint_count < ML_PARKED_ENDPOINTS; i++) {
+        if (p->endpoints[i].is_ipv6) continue;
+        r->ep_ip[r->endpoint_count] = p->endpoints[i].ip;
+        r->ep_port[r->endpoint_count] = p->endpoints[i].port;
+        r->endpoint_count++;
+    }
+    r->route_count = p->subnet_route_count;
+    if (r->route_count > MICROLINK_MAX_PEER_ROUTES) r->route_count = MICROLINK_MAX_PEER_ROUTES;
+    for (int k = 0; k < r->route_count; k++) {
+        r->route_net[k] = p->subnet_routes[k].network;
+        r->route_len[k] = p->subnet_routes[k].prefix_len;
+    }
+    r->derp_region = p->derp_region;
+    /* A cached peer no netmap has confirmed is parked as offline: its state
+     * is unknown, and parking it as online would let admit_parked_online()
+     * bring it straight back, evicting the next one. The next list gives
+     * its real state. */
+    r->online = p->online && p->netmap_confirmed;
+    r->is_exit_node = p->is_exit_node;
+}
+
+/* The update add_peer() takes, rebuilt from a record. */
+static void parked_to_update(const ml_parked_peer_t *r, ml_peer_update_t *u) {
+    memset(u, 0, sizeof(*u));
+    u->action = ML_PEER_ADD;
+    u->vpn_ip = r->vpn_ip;
+    memcpy(u->public_key, r->public_key, 32);
+    memcpy(u->disco_key, r->disco_key, 32);
+    memcpy(u->hostname, r->hostname, sizeof(r->hostname));
+    u->derp_region = r->derp_region;
+    u->endpoint_count = r->endpoint_count;
+    for (int i = 0; i < r->endpoint_count; i++) {
+        u->endpoints[i].ip = r->ep_ip[i];
+        u->endpoints[i].port = r->ep_port[i];
+    }
+    u->is_exit_node = r->is_exit_node;
+    u->subnet_route_count = r->route_count;
+    for (int k = 0; k < r->route_count; k++) {
+        u->subnet_routes[k].network = r->route_net[k];
+        u->subnet_routes[k].prefix_len = r->route_len[k];
+    }
+    u->has_online = true;
+    u->online = r->online;
+    u->has_node_id = r->node_id != 0;
+    u->node_id = r->node_id;
+}
+
+/* Store a record: over the same peer's record, in a free entry, or over the
+ * oldest one when the list is full. */
+/* listed: the current list contains this peer (an ADD of it); it then
+ * survives the drop at ML_PEER_LIST_END. Otherwise an existing record keeps
+ * its mark and a new one starts unmarked. */
+static void park_record(const ml_parked_peer_t *rec, bool listed) {
+    if (!parked_alloc()) {
+        ESP_LOGW(TAG, "Parked peer list unavailable, %s is dropped", rec->hostname);
+        return;
+    }
+    int slot = -1;
+    for (int i = 0; i < ML_PARKED_MAX; i++) {
+        const ml_parked_peer_t *e = &s_parked[i];
+        if (!e->used) continue;
+        if (memcmp(e->public_key, rec->public_key, 32) == 0 ||
+            (rec->node_id != 0 && e->node_id == rec->node_id)) { slot = i; break; }
+    }
+    bool fresh = slot < 0;
+    if (slot < 0) {
+        for (int i = 0; i < ML_PARKED_MAX; i++) {
+            if (!s_parked[i].used) { slot = i; break; }
+        }
+    }
+    if (slot < 0) {
+        /* Full: an offline peer goes first, the oldest one; an online peer
+         * only when every parked peer is online. */
+        slot = 0;
+        for (int i = 1; i < ML_PARKED_MAX; i++) {
+            const ml_parked_peer_t *a = &s_parked[i], *b = &s_parked[slot];
+            if (a->online != b->online) {
+                if (!a->online) slot = i;
+            } else if ((int32_t)(a->parked_ms - b->parked_ms) < 0) {
+                slot = i;
+            }
+        }
+        if (s_parked[slot].online) {
+            if (peer_warn_due(&s_warn_parked_full_ms)) {
+                ESP_LOGW(TAG, "Parked peer list full (%d), online peer %s is dropped for %s"
+                         " (repeats within a minute at debug level)",
+                         ML_PARKED_MAX, s_parked[slot].hostname, rec->hostname);
+            } else {
+                ESP_LOGD(TAG, "Parked peer list full (%d), online peer %s is dropped for %s",
+                         ML_PARKED_MAX, s_parked[slot].hostname, rec->hostname);
+            }
+        } else {
+            ESP_LOGD(TAG, "Parked peer list full (%d), offline peer %s is dropped for %s",
+                     ML_PARKED_MAX, s_parked[slot].hostname, rec->hostname);
+        }
+    }
+    ml_parked_peer_t *e = &s_parked[slot];
+    uint64_t node_id = (!fresh && e->node_id != 0) ? e->node_id : 0;
+    uint32_t parked_ms = e->parked_ms;
+    bool seen = !fresh && e->used && e->seen;
+    *e = *rec;
+    if (e->node_id == 0) e->node_id = node_id;     /* keep a NodeID learnt earlier */
+    e->parked_ms = fresh ? (uint32_t)ml_get_time_ms() : parked_ms;
+    e->used = true;
+    e->seen = listed || seen;
+    if (fresh) {
+        ESP_LOGI(TAG, "Peer parked (no slot): %s NodeID=%llu online=%d",
+                 e->hostname, (unsigned long long)e->node_id, e->online);
+    }
+}
+
+static void park_update(const ml_peer_update_t *u, bool listed) {
+    ml_parked_peer_t rec;
+    parked_from_update(&rec, u);
+    park_record(&rec, listed);
+}
+
+static void park_peer_slot(const ml_peer_t *p) {
+    ml_parked_peer_t rec;
+    parked_from_peer(&rec, p);
+    park_record(&rec, false);
+}
+
+int ml_wg_mgr_parked_slots(void) {
+    return ML_PARKED_MAX > 0 ? ML_PARKED_MAX : 0;
+}
+
+bool ml_wg_mgr_parked_get(int index, microlink_parked_peer_info_t *out) {
+    if (!s_parked || index < 0 || index >= ML_PARKED_MAX) return false;
+    const ml_parked_peer_t *e = &s_parked[index];
+    if (!e->used) return false;
+    memset(out, 0, sizeof(*out));
+    out->vpn_ip = e->vpn_ip;
+    memcpy(out->hostname, e->hostname, sizeof(out->hostname));
+    out->hostname[sizeof(out->hostname) - 1] = '\0';
+    out->online = e->online;
+    out->is_exit_node = e->is_exit_node;
+    out->subnet_route_count = e->route_count;
+    if (out->subnet_route_count > MICROLINK_MAX_PEER_ROUTES)
+        out->subnet_route_count = MICROLINK_MAX_PEER_ROUTES;
+    for (int k = 0; k < out->subnet_route_count; k++) {
+        out->subnet_routes[k].network = e->route_net[k];
+        out->subnet_routes[k].prefix_len = e->route_len[k];
+    }
+    return e->used;     /* unparked while copying: not reported */
+}
+
+static void unpark_peer(const ml_peer_update_t *u) {
+    int i = parked_find(u);
+    if (i >= 0) s_parked[i].used = false;
+}
+
+/* Table-full fallback for an online peer (2026-12-21). The slots used to stay
+ * with whoever got them first: peers restored from the NVS cache at boot and
+ * peers that went offline long ago kept the table full, and a peer that came
+ * online later was never added ("Peer table full"). The official client has no
+ * such limit, so the closest match is to give the slot to the peer that can
+ * actually be reached.
+ *
+ * Candidates, best first:
+ *   1. offline according to the netmap (Online=false),
+ *   2. restored from the NVS cache and not yet listed in a netmap this run --
+ *      the cache assumes them online, but nothing has confirmed it.
+ * Within a class the one with the oldest activity goes. The priority peer and
+ * the configured exit node are never evicted.
+ *
+ * The NVS cache entry is kept: the peer is still a tailnet member, only not
+ * reachable now. The evicted peer is parked (park_peer_slot): a patch that brings
+ * it back online adds it again. Returns the freed slot or -1. */
+static int evict_offline_peer(microlink_t *ml, const ml_peer_update_t *update) {
+    int evict_idx = -1, evict_class = 3;
+    uint64_t evict_activity = UINT64_MAX;
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        const ml_peer_t *q = &ml->peers[i];
+        if (!q->active) continue;
+        if (ml->config.priority_peer_ip != 0 && q->vpn_ip == ml->config.priority_peer_ip) continue;
+        if (ml->config.exit_node_ip != 0 && q->vpn_ip == ml->config.exit_node_ip) continue;
+        int cls;
+        if (!q->online) cls = 1;
+        else if (!q->netmap_confirmed) cls = 2;
+        else continue;
+        uint64_t activity = q->last_send_ms;
+        if (q->last_pong_recv_ms > activity) activity = q->last_pong_recv_ms;
+        if (cls < evict_class || (cls == evict_class && activity < evict_activity)) {
+            evict_class = cls;
+            evict_activity = activity;
+            evict_idx = i;
+        }
+    }
+    if (evict_idx < 0) return -1;
+
+    ml_peer_t *e = &ml->peers[evict_idx];
+    char evict_ip[16];
+    microlink_ip_to_str(e->vpn_ip, evict_ip);
+    ESP_LOGI(TAG, "Peer table full: %s peer %s (%s) makes room for online peer %s",
+             evict_class == 1 ? "offline" : "unconfirmed cached",
+             e->hostname, evict_ip, update->hostname);
+    if (e->wg_peer_index >= 0 && ml->wg_netif) {
+        wireguardif_remove_peer((struct netif *)ml->wg_netif, e->wg_peer_index);
+    }
+    park_peer_slot(e);
+    e->active = false;
+    return evict_idx;
+}
+
+/* Set by add_peer() when a listed peer already in the table goes from
+ * online to offline (a full PeersChanged entry instead of a patch, as the
+ * Tailscale SaaS sends it). process_peer_add() then offers the slot to a
+ * parked online peer. */
+static bool s_peer_went_offline;
+static int  s_list_parked_n;    /* list entries parked for want of a slot */
+static bool s_list_open;        /* defined with the held-back adds below */
+
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Peer allowlist filter: don't waste WG slots on non-allowed peers.
      * Still process updates for existing peers (they may become allowed later). */
@@ -782,20 +1126,30 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 
     /* Check if peer already exists */
     int idx = find_peer_by_key(ml, update->public_key);
+    bool new_slot = false;
     if (idx >= 0) {
         ESP_LOGI(TAG, "Updating existing peer %s (idx=%d)", update->hostname, idx);
     } else {
-        /* Find free slot */
-        idx = -1;
+        new_slot = true;
+        /* Find a free slot. The table holds at most config.max_peers active
+         * peers (clamped to ML_MAX_PEERS at init); the array itself is sized
+         * for the build maximum. */
+        int active_n = 0, free_idx = -1;
         for (int i = 0; i < ML_MAX_PEERS; i++) {
-            if (!ml->peers[i].active) {
-                idx = i;
-                break;
-            }
+            if (ml->peers[i].active) active_n++;
+            else if (free_idx < 0) free_idx = i;
         }
+        idx = (active_n < ml->config.max_peers) ? free_idx : -1;
+
+        /* No eviction while a peer list is open: a peer that looks
+         * evictable now (offline in the last list, or cached and not yet
+         * confirmed) may be listed online further down the same list.
+         * The peer is parked instead, and ML_PEER_LIST_END decides, with
+         * the whole list known. */
+        bool may_evict = !s_list_open;
 
         /* Peer table full — evict LRU non-priority peer if incoming peer is priority */
-        if (idx < 0 && ml->config.priority_peer_ip != 0 &&
+        if (idx < 0 && may_evict && ml->config.priority_peer_ip != 0 &&
             update->vpn_ip == ml->config.priority_peer_ip) {
             uint64_t oldest_ms = UINT64_MAX;
             int evict_idx = -1;
@@ -819,15 +1173,37 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
                     wireguardif_remove_peer((struct netif *)ml->wg_netif,
                                             ml->peers[evict_idx].wg_peer_index);
                 }
+                park_peer_slot(&ml->peers[evict_idx]);
                 ml->peers[evict_idx].active = false;
                 idx = evict_idx;
             }
         }
 
+        /* Peer table full — an online peer takes the slot of an offline one */
         if (idx < 0) {
-            ESP_LOGW(TAG, "Peer table full (%d slots), cannot add %s",
-                     ML_MAX_PEERS, update->hostname);
-            return -1;
+            bool incoming_online = update->has_online ? update->online : true;
+            if (incoming_online && may_evict) idx = evict_offline_peer(ml, update);
+        }
+
+        if (idx < 0) {
+            /* Not lost: the caller parks it (with parking turned off,
+             * it waits for the next full netmap). */
+            if (ML_PARKED_MAX > 0) {
+                /* Once per peer of every netmap on a large tailnet: debug
+                 * level; the list's close logs one summary line. */
+                ESP_LOGD(TAG, "Peer table full (%d slots), cannot add %s",
+                         ml->config.max_peers, update->hostname);
+            } else {
+                if (peer_warn_due(&s_warn_table_full_ms)) {
+                    ESP_LOGW(TAG, "Peer table full (%d slots), cannot add %s"
+                             " (repeats within a minute at debug level)",
+                             ml->config.max_peers, update->hostname);
+                } else {
+                    ESP_LOGD(TAG, "Peer table full (%d slots), cannot add %s",
+                             ml->config.max_peers, update->hostname);
+                }
+            }
+            return -2;   /* the caller parks it */
         }
         if (idx >= ml->peer_count) {
             ml->peer_count = idx + 1;
@@ -835,6 +1211,14 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     }
 
     ml_peer_t *p = &ml->peers[idx];
+    /* A slot taken by a new peer starts clean. Not every field is set
+     * below: a reused slot (freed, or evicted a moment ago) kept the old
+     * peer's last_init_handshake_ms and last_derp_attempt_ms, which held
+     * back the new peer's first handshake by up to 30 s. */
+    if (new_slot) {
+        memset(p, 0, sizeof(*p));
+        drop_probes_for_slot(idx);
+    }
     p->vpn_ip = update->vpn_ip;
     memcpy(p->public_key, update->public_key, 32);
     memcpy(p->disco_key, update->disco_key, 32);
@@ -842,6 +1226,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     p->hostname[sizeof(p->hostname) - 1] = '\0';
     p->derp_region = update->derp_region;
     p->active = true;
+    p->netmap_confirmed = true;
 
     /* Copy endpoints */
     p->endpoint_count = update->endpoint_count;
@@ -877,7 +1262,9 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Liveness flag from control plane. has_online=false means the field was
      * absent in this MapResponse; default to true rather than offline so a
      * silent control plane doesn't grey out the whole peer list. */
+    bool was_online = !new_slot && p->online;
     p->online = update->has_online ? update->online : true;
+    if (was_online && !p->online) s_peer_went_offline = true;
     if (update->has_node_id) {
         p->node_id = update->node_id;
     }
@@ -935,12 +1322,180 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     return idx;
 }
 
+/* ML_PEER_ADD: a peer without a slot is parked, one that got a slot leaves
+ * the parked list. */
+static bool s_list_authoritative;
+
+static bool admit_parked_online(microlink_t *ml);
+
+/* Returns add_peer()'s result: the slot, -1 refused (allowlist), -2 no slot. */
+
+/* listed: the update is an entry of the current peer list (see park_record). */
+static int process_peer_add(microlink_t *ml, const ml_peer_update_t *update, bool listed) {
+    s_peer_went_offline = false;
+    int r = add_peer(ml, update);
+    if (r == -2) {
+        park_update(update, listed);
+        if (listed) s_list_parked_n++;
+    }
+    /* Got a slot, or the allowlist refuses it: either way not parked. A
+     * refused peer is no route of this router; a new entry that the
+     * allowlist accepts parks it again. */
+    else unpark_peer(update);
+    /* A table peer went offline through a full entry: it is evictable now.
+     * The peer admitted here is new to the table, so it cannot set the
+     * flag again; an evicted peer is parked, which admits nothing. While a
+     * list is open admit_parked_online() does nothing; END covers it. */
+    if (s_peer_went_offline) {
+        s_peer_went_offline = false;
+        admit_parked_online(ml);
+    }
+    return r;
+}
+
+/* New peers held back to the end of their list (2026-12-21). Within one
+ * MapResponse a new online peer could come before a listed peer that goes
+ * offline in the same list, or before a PeersRemoved entry: the table was
+ * still full when the new peer was tried, and it was left out although a
+ * slot was about to become free. While a list is open, a new peer that finds
+ * the table full now waits here; the list's state changes and removals are
+ * applied first, and the held peers are added at ML_PEER_LIST_END, in list
+ * order. */
+#define ML_DEFERRED_ADD_MAX CONFIG_ML_DEFERRED_ADD_MAX
+static ml_peer_update_t *s_deferred[ML_DEFERRED_ADD_MAX > 0 ? ML_DEFERRED_ADD_MAX : 1];
+static int s_deferred_count;
+static bool s_list_open;
+static uint64_t s_list_open_ms;     /* last own entry of the open list */
+static uint64_t s_list_begin_ms;    /* its BEGIN */
+static uint32_t s_list_seq;         /* its sequence number */
+static uint32_t s_closed_list_seq;  /* list closed by the timeout, END not seen */
+static bool     s_closed_list_auth; /* ... and its BEGIN was authoritative */
+#define ML_LIST_END_TIMEOUT_MS 5000
+#define ML_LIST_MAX_OPEN_MS    30000
+
+static bool peer_table_full(const microlink_t *ml) {
+    int active_n = 0;
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        if (ml->peers[i].active) active_n++;
+    }
+    return active_n >= ml->config.max_peers;
+}
+
+static void flush_deferred_adds(microlink_t *ml) {
+    for (int i = 0; i < s_deferred_count; i++) {
+        process_peer_add(ml, s_deferred[i], true);
+        free(s_deferred[i]);
+        s_deferred[i] = NULL;
+    }
+    s_deferred_count = 0;
+}
+
+/* true: the update is kept in s_deferred and freed by flush_deferred_adds(). */
+static bool defer_peer_add(microlink_t *ml, ml_peer_update_t *update) {
+    if (!s_list_open || s_deferred_count >= ML_DEFERRED_ADD_MAX) return false;
+    /* An offline peer would not get a slot at the end either: it is parked
+     * right away (add_peer() refuses it, no eviction while the list is
+     * open). So is an online one when the held-back list is full; the
+     * admission at ML_PEER_LIST_END takes it from the parked list. */
+    if (update->has_online && !update->online) return false;
+    if (find_peer_by_key(ml, update->public_key) >= 0) return false;
+    if (!peer_table_full(ml)) return false;
+    s_deferred[s_deferred_count++] = update;
+    return true;
+}
+
+/* A slot became free, or a table peer went offline (and is now evictable):
+ * the most recently parked online peer is added through the normal path,
+ * with eviction if the table is full. Without this it waited for an
+ * Online=true patch or the next full netmap. Not while a list is open: its
+ * END takes care of it. Returns true if the peer got a slot. */
+/* Would add_peer() find room for an online peer with this address in a full
+ * table? The same candidates as evict_offline_peer() (offline, or cached
+ * and unconfirmed; never the priority peer or the exit node), plus any
+ * other peer when the incoming one is the priority peer. */
+static bool slot_obtainable(const microlink_t *ml, uint32_t vpn_ip) {
+    bool incoming_priority = ml->config.priority_peer_ip != 0 &&
+                             vpn_ip == ml->config.priority_peer_ip;
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        const ml_peer_t *q = &ml->peers[i];
+        if (!q->active) continue;
+        if (ml->config.priority_peer_ip != 0 && q->vpn_ip == ml->config.priority_peer_ip) continue;
+        if (incoming_priority) return true;
+        if (ml->config.exit_node_ip != 0 && q->vpn_ip == ml->config.exit_node_ip) continue;
+        if (!q->online || !q->netmap_confirmed) return true;
+    }
+    return false;
+}
+
+static bool admit_parked_online(microlink_t *ml) {
+    if (!s_parked || s_list_open) return false;
+    /* Newest first; a candidate the allowlist refuses leaves the parked
+     * list (process_peer_add) and the next one is tried. */
+    for (int tries = 0; tries < ML_PARKED_MAX; tries++) {
+        int best = -1;
+        for (int i = 0; i < ML_PARKED_MAX; i++) {
+            const ml_parked_peer_t *e = &s_parked[i];
+            if (!e->used || !e->online) continue;
+            if (best < 0 || (int32_t)(e->parked_ms - s_parked[best].parked_ms) > 0) best = i;
+        }
+        if (best < 0) return false;
+
+        /* Only when add_peer() can place it: a free slot, or a peer the
+         * eviction rules would give up. Otherwise the attempt only failed,
+         * parked the same peer again and logged "Peer table full" again. */
+        bool table_full = peer_table_full(ml);
+        if (table_full && !slot_obtainable(ml, s_parked[best].vpn_ip)) return false;
+
+        ml_peer_update_t *u = ml_psram_calloc(1, sizeof(*u));
+        if (!u) return false;
+        parked_to_update(&s_parked[best], u);
+        int r = process_peer_add(ml, u, false);
+        if (r >= 0) {
+            ESP_LOGI(TAG, "Parked online peer %s takes %s", u->hostname,
+                     table_full ? "a slot (eviction)" : "the free slot");
+            free(u);
+            return true;
+        }
+        if (r == -1) {
+            ESP_LOGD(TAG, "Parked peer %s refused by the allowlist — unparked", u->hostname);
+            free(u);
+            continue;
+        }
+        free(u);
+        return false;
+    }
+    return false;
+}
+
+/* After a list closes (END, timeout, or a lost END): parked online peers
+ * take the slots the list freed, and those of table peers it showed offline
+ * (through the eviction rule) -- every parked online peer is considered,
+ * newest first, the ones the list parked included. Stops when no slot can
+ * be had; an evicted peer is parked offline, so it is not picked again. */
+static void admit_all_parked(microlink_t *ml) {
+    if (s_list_parked_n > 0) {
+        ESP_LOGI(TAG, "Peer list: %d peer(s) parked, table full (%d slots)",
+                 s_list_parked_n, ml->config.max_peers);
+        s_list_parked_n = 0;
+    }
+    for (int n = 0; n < ML_PARKED_MAX; n++) {
+        if (!admit_parked_online(ml)) break;
+    }
+}
+
 static void remove_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* PeersRemoved identifies the peer by NodeID (#42); the authoritative
      * sweep and the legacy nodekey form identify it by public key. */
     int idx = update->has_node_id ? find_peer_by_node_id(ml, update->node_id)
                                   : find_peer_by_key(ml, update->public_key);
     if (idx < 0) {
+        int pi = parked_find(update);
+        if (pi >= 0) {
+            ESP_LOGI(TAG, "Parked peer removed: %s", s_parked[pi].hostname);
+            ml_peer_nvs_remove(s_parked[pi].public_key);
+            s_parked[pi].used = false;
+            return;
+        }
         if (update->has_node_id)
             ESP_LOGW(TAG, "PeersRemoved for unknown NodeID=%llu — ignored",
                      (unsigned long long)update->node_id);
@@ -962,23 +1517,119 @@ static void remove_peer(microlink_t *ml, const ml_peer_update_t *update) {
     ml_peer_nvs_remove(ml->peers[idx].public_key);
 
     ml->peers[idx].active = false;
+    drop_probes_for_slot(idx);
 
     /* Compact peer_count */
     while (ml->peer_count > 0 && !ml->peers[ml->peer_count - 1].active) {
         ml->peer_count--;
     }
+
+    admit_parked_online(ml);
 }
 
 static void process_peer_updates(microlink_t *ml) {
     ml_peer_update_t *update;
     while (xQueueReceive(ml->peer_update_queue, &update, 0) == pdTRUE) {
         if (!update) continue;
+        /* The end-of-list timeout counts from the open list's last own
+         * entry (its ADDs and sweep removals, tagged by coord with the
+         * list's sequence number), not from BEGIN: a long list arriving
+         * slowly is not cut short. Entries of later responses (patches,
+         * PeersRemoved) carry 0 and do not extend it. */
+        if (s_list_open && update->list_seq != 0 && update->list_seq == s_list_seq) {
+            s_list_open_ms = ml_get_time_ms();
+        }
         switch (update->action) {
         case ML_PEER_ADD:
-            add_peer(ml, update);
+            /* A parked peer this list names is marked at once: if it is
+             * held back, its record is only rewritten after the drop. */
+            if (s_list_open) {
+                int pi = parked_find(update);
+                if (pi >= 0) s_parked[pi].seen = true;
+            }
+            if (defer_peer_add(ml, update)) continue;   /* not freed here */
+            process_peer_add(ml, update, true);
             break;
         case ML_PEER_REMOVE:
             remove_peer(ml, update);
+            break;
+        case ML_PEER_LIST_BEGIN:
+            if (s_list_open) {          /* the previous list's END was lost */
+                s_list_open = false;
+                flush_deferred_adds(ml);
+                admit_all_parked(ml);
+            }
+            s_list_open = true;
+            s_closed_list_seq = 0;
+            s_list_open_ms = s_list_begin_ms = ml_get_time_ms();
+            s_list_seq = update->list_seq;
+            s_list_authoritative = update->authoritative;
+            if (s_list_authoritative && s_parked) {
+                for (int i = 0; i < ML_PARKED_MAX; i++) s_parked[i].seen = false;
+            }
+            break;
+        case ML_PEER_LIST_END: {
+            bool was_open = s_list_open;    /* not closed by the timeout */
+            s_list_open = false;            /* evictions are allowed again */
+            /* A full list that no longer names a parked peer: it has left.
+             * Only when coord says every listed peer arrived: a lost ADD
+             * would otherwise drop a live member. Its NVS entry goes too,
+             * like the #32 sweep's: kept, a revoked peer would come back
+             * from the cache at the next boot. Before the held-back peers are
+             * added: a table peer they evict is parked unmarked, and every
+             * table peer is listed (the sweep removed the others). */
+            bool applied = was_open && s_list_authoritative && update->authoritative;
+            if (applied && s_parked) {
+                for (int i = 0; i < ML_PARKED_MAX; i++) {
+                    if (!s_parked[i].used || s_parked[i].seen) continue;
+                    ESP_LOGI(TAG, "Parked peer %s not in netmap — dropped",
+                             s_parked[i].hostname);
+                    ml_peer_nvs_remove(s_parked[i].public_key);
+                    s_parked[i].used = false;
+                }
+            }
+            s_list_authoritative = false;
+            flush_deferred_adds(ml);
+            admit_all_parked(ml);
+            /* Stack margin after the heaviest path (a full table, with
+             * evictions and admissions): logged once per boot. */
+            {
+                static bool stack_logged;
+                if (!stack_logged && peer_table_full(ml)) {
+                    stack_logged = true;
+                    ESP_LOGI(TAG, "wg_mgr stack free min %u B (after a full-table netmap)",
+                             (unsigned)uxTaskGetStackHighWaterMark(NULL));
+                }
+            }
+            /* A full netmap, every entry of it delivered: the table now holds
+             * this session's peers and routes. Counted after the table is
+             * ordered (microlink_netmaps_applied() is read by other tasks). */
+            /* The END of a list the timeout closed: by now every entry of
+             * that list is applied (the queue is in order), so an applied
+             * END still counts. The parked drop is skipped: the timeout
+             * already admitted peers on the list's state. */
+            bool late = !was_open && update->authoritative && update->list_seq != 0 &&
+                        update->list_seq == s_closed_list_seq && s_closed_list_auth;
+            s_closed_list_seq = 0;
+            if (applied || late) {
+                __sync_synchronize();
+                ml->netmaps_applied++;
+            }
+            break;
+        }
+        case ML_PEER_NETMAP_EMPTY:
+            /* Sent without a list of its own; an open list here is one whose
+             * END was not queued (coord retries the count with this marker):
+             * its peers are all queued ahead of it, so close it first. It
+             * does not count as authoritative for the parked list. */
+            if (s_list_open) {
+                s_list_open = false;
+                flush_deferred_adds(ml);
+                s_list_authoritative = false;
+                admit_all_parked(ml);
+            }
+            __sync_synchronize();
+            ml->netmaps_applied++;
             break;
         case ML_PEER_UPDATE_ENDPOINT:
             /* Delta from PeersChangedPatch. Look up by NodeID first (the
@@ -1017,6 +1668,35 @@ static void process_peer_updates(microlink_t *ml) {
                     ESP_LOGI(TAG, "Peer patched: %s (NodeID=%llu eps=%d derp=%d online=%d)",
                              p->hostname, (unsigned long long)p->node_id,
                              p->endpoint_count, p->derp_region, p->online);
+                    /* Went offline: a parked online peer may take its slot. */
+                    if (update->has_online && !update->online) {
+                        admit_parked_online(ml);
+                    }
+                } else if ((idx = parked_find(update)) >= 0) {
+                    ml_parked_peer_t *r = &s_parked[idx];
+                    if (update->endpoint_count > 0) parked_set_endpoints(r, update);
+                    if (update->derp_region > 0) r->derp_region = update->derp_region;
+                    if (update->has_online) r->online = update->online;
+                    ESP_LOGI(TAG, "Parked peer patched: %s (NodeID=%llu online=%d)",
+                             r->hostname, (unsigned long long)update->node_id, r->online);
+                    if (update->has_online && update->online) {
+                        /* Back online: add it like a netmap entry, from a
+                         * temporary update (an eviction may park another
+                         * peer into this record). */
+                        ml_peer_update_t *u = ml_psram_calloc(1, sizeof(*u));
+                        if (u) {
+                            parked_to_update(r, u);
+                            int res = process_peer_add(ml, u, false);
+                            if (res >= 0) {
+                                ESP_LOGI(TAG, "Parked peer %s is online again — added",
+                                         u->hostname);
+                            } else {
+                                ESP_LOGD(TAG, "Parked peer %s is online again — %s, stays parked",
+                                         u->hostname, res == -1 ? "refused" : "no slot");
+                            }
+                            free(u);
+                        }
+                    }
                 } else {
                     ESP_LOGW(TAG, "Patch for unknown peer (NodeID=%llu) — ignored",
                              (unsigned long long)update->node_id);
@@ -1025,6 +1705,24 @@ static void process_peer_updates(microlink_t *ml) {
             break;
         }
         free(update);
+    }
+
+    /* A list whose END never came (its allocation or queue send failed):
+     * the held peers are added after ML_LIST_END_TIMEOUT_MS instead of at
+     * the next list. The list does not count as complete. */
+    /* A hard cap from BEGIN as well, should the list's own entries keep
+     * trickling in. */
+    uint64_t now_ms = ml_get_time_ms();
+    if (s_list_open && (now_ms - s_list_open_ms > ML_LIST_END_TIMEOUT_MS ||
+                        now_ms - s_list_begin_ms > ML_LIST_MAX_OPEN_MS)) {
+        ESP_LOGW(TAG, "Peer list end not received (%d ms quiet / %d ms open) — closing the list",
+                 ML_LIST_END_TIMEOUT_MS, ML_LIST_MAX_OPEN_MS);
+        s_closed_list_seq = s_list_seq;
+        s_closed_list_auth = s_list_authoritative;
+        s_list_open = false;
+        flush_deferred_adds(ml);
+        s_list_authoritative = false;
+        admit_all_parked(ml);
     }
 }
 
@@ -2302,9 +3000,14 @@ void ml_wg_mgr_task(void *arg) {
 
     /* Initialize probe tracking */
     memset(pending_probes, 0, sizeof(pending_probes));
+    if (s_parked) memset(s_parked, 0, ML_PARKED_MAX * sizeof(ml_parked_peer_t));
+    s_list_authoritative = false;
+    for (int i = 0; i < s_deferred_count; i++) free(s_deferred[i]);
+    s_deferred_count = 0;
+    s_list_open = false;
 
     /* Load cached peers from NVS for fast boot */
-    int cached = ml_peer_nvs_load_all(ml->peers, ML_MAX_PEERS);
+    int cached = ml_peer_nvs_load_all(ml->peers, ml->config.max_peers);
     if (cached > 0) {
         ml->peer_count = cached;
         ESP_LOGI(TAG, "Pre-loaded %d cached peers from NVS", cached);

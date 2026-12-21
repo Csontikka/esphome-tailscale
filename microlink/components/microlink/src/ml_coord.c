@@ -1876,7 +1876,61 @@ static bool lp_acc_append(microlink_t *ml, const uint8_t *data, size_t len);
  * repeating for every peer. Coord task only. */
 static bool s_peers_sliced;
 
+/* A peer of the open list did not reach wg_mgr (allocation failed, malformed
+ * key, queue full). The END marker then does not confirm a complete list, so
+ * wg_mgr does not drop parked peers that may simply have been lost here. */
+static bool s_list_add_lost;
+/* The one-at-a-time path (map_sliced_peers) leaves its END marker to the
+ * parse_peers_from_map_response() call on the rest of the message, so that
+ * the message's PeersRemoved and patches are applied before the held adds. */
+static bool s_sliced_end_pending;
+static bool s_sliced_end_authoritative;
+/* Sequence numbers of peer lists (ml_peer_update_t.list_seq): one per
+ * MapResponse that carries a list, never 0. s_sliced_list_seq is the number
+ * of the list map_sliced_peers() is sending. */
+static uint32_t s_peer_list_seq;
+static uint32_t s_sliced_list_seq;
+
+static uint32_t next_peer_list_seq(void) {
+    if (++s_peer_list_seq == 0) s_peer_list_seq = 1;
+    return s_peer_list_seq;
+}
+
+/* Queue an ML_PEER_LIST_BEGIN / ML_PEER_LIST_END marker for wg_mgr. At END,
+ * authoritative=true confirms the full list was read completely. */
+static bool queue_peer_list_marker(microlink_t *ml, int action, bool authoritative,
+                                   uint32_t list_seq) {
+    ml_peer_update_t *m = ml_psram_calloc(1, sizeof(ml_peer_update_t));
+    if (!m) return false;
+    m->action = action;
+    m->authoritative = authoritative;
+    m->list_seq = list_seq;
+    if (xQueueSend(ml->peer_update_queue, &m, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        free(m);
+        return false;
+    }
+    return true;
+}
+
 static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
+    /* Set when this call opened a peer list (not in the one-at-a-time path,
+     * which frames the whole list itself). */
+    bool list_open = false;
+    /* This response's list number; the one-at-a-time path's single-peer
+     * calls carry the number of the list map_sliced_peers() opened. */
+    uint32_t list_seq = s_peers_sliced ? s_sliced_list_seq : 0;
+    /* Cleared when any other entry of this response (a sweep removal, a
+     * PeersRemoved entry, a patch) is lost on its way to wg_mgr: the table
+     * then lacks part of it, and the response does not count as applied. */
+    bool intact = true;
+
+    /* Retry a lost count marker. Not while the one-at-a-time path has a list
+     * open: the marker would close that list early (map_sliced_peers retries
+     * it before its BEGIN). */
+    if (ml->netmap_count_pending && !s_peers_sliced && !s_sliced_end_pending &&
+        queue_peer_list_marker(ml, ML_PEER_NETMAP_EMPTY, false, 0)) {
+        ml->netmap_count_pending = false;
+    }
     /* Try all field names used by Tailscale (copied from v1 lines 3176-3184):
      *   "Peers"        - Full peer list (initial Stream=false response)
      *   "PeersChanged" - Incremental updates (Stream=true long-poll)
@@ -1901,19 +1955,79 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
     }
     if (!peers || !cJSON_IsArray(peers)) {
         /* Normal for delta updates (PeersRemoved, PeersChangedPatch only) */
+        if (peers && !s_peers_sliced) s_list_add_lost = true;  /* not a usable list */
         goto check_removed;
     }
 
     int count = cJSON_GetArraySize(peers);
     if (!s_peers_sliced) ESP_LOGI(TAG, "MapResponse: %d peers", count);
+    if (!s_peers_sliced) {
+        s_list_add_lost = false;
+        list_seq = next_peer_list_seq();
+        list_open = queue_peer_list_marker(ml, ML_PEER_LIST_BEGIN, authoritative, list_seq);
+    }
+
+    /* #32 sweep: any table entry whose nodekey is absent from an
+     * authoritative list gets queued for removal. This is what makes ACL
+     * revocation (and any other silent omission — e.g. NVS-cached peers
+     * from a previous control plane) actually reach the device. Queued
+     * BEFORE the adds below: with a full peer table the slot of a departed
+     * peer must be free before the peer that replaces it is added. A listed
+     * peer is never swept, so the order does not matter for those. The
+     * no-PSRAM path (parsed one at a time) only knows the full key list at
+     * the end and sweeps there; a full table is covered by the offline-peer
+     * eviction in add_peer(). */
+    if (authoritative) {
+        int swept = 0;
+        for (int i = 0; i < ML_MAX_PEERS; i++) {
+            if (!ml->peers[i].active) continue;
+
+            bool present = false;
+            cJSON *pj;
+            cJSON_ArrayForEach(pj, peers) {
+                cJSON *k = cJSON_GetObjectItem(pj, "Key");
+                if (!k || !k->valuestring) continue;
+                const char *hex = k->valuestring;
+                if (strncmp(hex, "nodekey:", 8) == 0) hex += 8;
+                uint8_t key[32];
+                if (hex_to_bytes(hex, key, 32) != 32) continue;
+                if (memcmp(key, ml->peers[i].public_key, 32) == 0) {
+                    present = true;
+                    break;
+                }
+            }
+            if (present) continue;
+
+            ml_peer_update_t *rm = ml_psram_calloc(1, sizeof(ml_peer_update_t));
+            if (!rm) { intact = false; continue; }
+            rm->action = ML_PEER_REMOVE;
+            rm->list_seq = list_seq;
+            memcpy(rm->public_key, ml->peers[i].public_key, 32);
+            ESP_LOGI(TAG, "Peer sweep: %s not in authoritative netmap — removing",
+                     ml->peers[i].hostname);
+            if (xQueueSend(ml->peer_update_queue, &rm, pdMS_TO_TICKS(100)) != pdTRUE) {
+                free(rm);
+                intact = false;
+            } else {
+                swept++;
+            }
+        }
+        if (swept > 0) {
+            ESP_LOGI(TAG, "Peer sweep: %d stale peer(s) removed", swept);
+        }
+    }
 
     cJSON *peer;
     cJSON_ArrayForEach(peer, peers) {
         /* Allocate peer update (freed by wg_mgr after processing) */
         ml_peer_update_t *update = ml_psram_calloc(1, sizeof(ml_peer_update_t));
-        if (!update) continue;
+        if (!update) {
+            s_list_add_lost = true;
+            continue;
+        }
 
         update->action = ML_PEER_ADD;
+        update->list_seq = list_seq;
 
         /* NodeID — Tailscale int64 wire ID. Needed so PeersChangedPatch
          * deltas (which key off ID, not nodekey) can find the peer slot. */
@@ -1940,6 +2054,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
         if (node_hex && strncmp(node_hex, "nodekey:", 8) == 0) node_hex += 8;
         if (hex_to_bytes(node_hex, update->public_key, 32) != 32) {
             ESP_LOGW(TAG, "peer with malformed node key skipped");
+            s_list_add_lost = true;
             free(update);
             continue;
         }
@@ -1951,6 +2066,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
             if (strncmp(hex, "discokey:", 9) == 0) hex += 9;
             if (hex_to_bytes(hex, update->disco_key, 32) != 32) {
                 ESP_LOGW(TAG, "peer with malformed disco key skipped");
+                s_list_add_lost = true;
                 free(update);
                 continue;
             }
@@ -2055,51 +2171,8 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
         /* Send to wg_mgr task via queue */
         if (xQueueSend(ml->peer_update_queue, &update, pdMS_TO_TICKS(100)) != pdTRUE) {
             ESP_LOGW(TAG, "Peer update queue full, dropping %s", update->hostname);
+            s_list_add_lost = true;
             free(update);
-        }
-    }
-
-    /* #32 sweep: any table entry whose nodekey is absent from an
-     * authoritative list gets queued for removal. This is what makes ACL
-     * revocation (and any other silent omission — e.g. NVS-cached peers
-     * from a previous control plane) actually reach the device. Queued
-     * AFTER the adds above, so listed peers are updated first and only
-     * true leftovers are removed. */
-    if (authoritative) {
-        int swept = 0;
-        for (int i = 0; i < ML_MAX_PEERS; i++) {
-            if (!ml->peers[i].active) continue;
-
-            bool present = false;
-            cJSON *pj;
-            cJSON_ArrayForEach(pj, peers) {
-                cJSON *k = cJSON_GetObjectItem(pj, "Key");
-                if (!k || !k->valuestring) continue;
-                const char *hex = k->valuestring;
-                if (strncmp(hex, "nodekey:", 8) == 0) hex += 8;
-                uint8_t key[32];
-                if (hex_to_bytes(hex, key, 32) != 32) continue;
-                if (memcmp(key, ml->peers[i].public_key, 32) == 0) {
-                    present = true;
-                    break;
-                }
-            }
-            if (present) continue;
-
-            ml_peer_update_t *rm = ml_psram_calloc(1, sizeof(ml_peer_update_t));
-            if (!rm) continue;
-            rm->action = ML_PEER_REMOVE;
-            memcpy(rm->public_key, ml->peers[i].public_key, 32);
-            ESP_LOGI(TAG, "Peer sweep: %s not in authoritative netmap — removing",
-                     ml->peers[i].hostname);
-            if (xQueueSend(ml->peer_update_queue, &rm, pdMS_TO_TICKS(100)) != pdTRUE) {
-                free(rm);
-            } else {
-                swept++;
-            }
-        }
-        if (swept > 0) {
-            ESP_LOGI(TAG, "Peer sweep: %d stale peer(s) removed", swept);
         }
     }
 
@@ -2119,7 +2192,7 @@ check_removed:
             if (!cJSON_IsNumber(key_item) && !key_item->valuestring) continue;
 
             ml_peer_update_t *update = ml_psram_calloc(1, sizeof(ml_peer_update_t));
-            if (!update) continue;
+            if (!update) { intact = false; continue; }
 
             update->action = ML_PEER_REMOVE;
 
@@ -2142,6 +2215,7 @@ check_removed:
 
             if (xQueueSend(ml->peer_update_queue, &update, pdMS_TO_TICKS(100)) != pdTRUE) {
                 free(update);
+                intact = false;
             }
         }
     }
@@ -2159,7 +2233,7 @@ check_removed:
             if (!cJSON_IsObject(patch)) continue;
 
             ml_peer_update_t *update = ml_psram_calloc(1, sizeof(ml_peer_update_t));
-            if (!update) continue;
+            if (!update) { intact = false; continue; }
             update->action = ML_PEER_UPDATE_ENDPOINT;
 
             /* NodeID is the primary peer key in PeersChangedPatch. */
@@ -2222,7 +2296,46 @@ check_removed:
 
             if (xQueueSend(ml->peer_update_queue, &update, pdMS_TO_TICKS(100)) != pdTRUE) {
                 free(update);
+                intact = false;
             }
+        }
+    }
+
+    /* Applied in full: a full list, every entry of the response queued.
+     * ML_PEER_LIST_END carries it, so wg_mgr counts the netmap once the
+     * entries ahead of the marker are in the table. A peer lost on the way
+     * (allocation, malformed key, full queue) is missing from what wg_mgr
+     * sees, so the list must not count as full. An empty tailnet sends "Node"
+     * without "Peers" and counts through ML_PEER_NETMAP_EMPTY. The calls
+     * map_sliced_peers() makes for single peers send no marker. */
+    if (s_peers_sliced) return;
+    if (list_open) {
+        bool applied = authoritative && !s_list_add_lost && intact;
+        if (authoritative && s_list_add_lost) {
+            ESP_LOGW(TAG, "Peer list: not every listed peer was queued — not treated as complete");
+        }
+        if (!queue_peer_list_marker(ml, ML_PEER_LIST_END, applied, list_seq) && applied) {
+            ml->netmap_count_pending = true;
+        }
+    } else if (s_sliced_end_pending) {
+        /* The one-at-a-time path's list: closed here, after this message's
+         * PeersRemoved and patches. */
+        s_sliced_end_pending = false;
+        bool applied = s_sliced_end_authoritative && !s_list_add_lost && intact;
+        if (s_sliced_end_authoritative && s_list_add_lost) {
+            ESP_LOGW(TAG, "Peer list: not every listed peer was queued — not treated as complete");
+        }
+        if (!queue_peer_list_marker(ml, ML_PEER_LIST_END, applied, s_sliced_list_seq) &&
+            applied) {
+            ml->netmap_count_pending = true;
+        }
+    } else {
+        bool applied = peers && authoritative && !s_list_add_lost && intact;
+        bool empty_netmap = !peers && intact && cJSON_GetObjectItem(root, "Node") &&
+                            !removed && !patches;
+        if ((applied || empty_netmap) &&
+            !queue_peer_list_marker(ml, ML_PEER_NETMAP_EMPTY, false, 0)) {
+            ml->netmap_count_pending = true;
         }
     }
 }
@@ -2644,6 +2757,15 @@ static void map_sliced_peers(microlink_t *ml) {
     bool keys_complete = true;  /* never sweep from an incomplete list */
     int count = 0;
     ml_json_slice el;
+    if (ml->netmap_count_pending &&
+        queue_peer_list_marker(ml, ML_PEER_NETMAP_EMPTY, false, 0)) {
+        ml->netmap_count_pending = false;
+    }
+    s_list_add_lost = false;
+    s_sliced_end_pending = false;
+    s_sliced_list_seq = next_peer_list_seq();
+    bool list_open = queue_peer_list_marker(ml, ML_PEER_LIST_BEGIN, authoritative,
+                                            s_sliced_list_seq);
     s_peers_sliced = true;
     while (ml_json_array_next(&it, &el)) {
         cJSON *peer = map_parse_slice(el);
@@ -2694,13 +2816,15 @@ static void map_sliced_peers(microlink_t *ml) {
             }
             if (present) continue;
             ml_peer_update_t *rm = ml_psram_calloc(1, sizeof(ml_peer_update_t));
-            if (!rm) continue;
+            if (!rm) { s_list_add_lost = true; continue; }   /* not applied */
             rm->action = ML_PEER_REMOVE;
+            rm->list_seq = s_sliced_list_seq;
             memcpy(rm->public_key, ml->peers[i].public_key, 32);
             ESP_LOGI(TAG, "Peer sweep: %s not in authoritative netmap — removing",
                      ml->peers[i].hostname);
             if (xQueueSend(ml->peer_update_queue, &rm, pdMS_TO_TICKS(100)) != pdTRUE) {
                 free(rm);
+                s_list_add_lost = true;
             } else {
                 swept++;
             }
@@ -2709,6 +2833,13 @@ static void map_sliced_peers(microlink_t *ml) {
     } else if (authoritative) {
         ESP_LOGW(TAG, "Peer sweep skipped: the peer list could not be read completely");
     }
+    /* END goes out after the rest of the message (PeersRemoved, patches) has
+     * been parsed: see s_sliced_end_pending. */
+    /* Also when BEGIN could not be queued: the END then reaches a closed
+     * list and only admits parked peers, and the message is not counted as
+     * an empty netmap. */
+    s_sliced_end_pending = true;
+    s_sliced_end_authoritative = list_open && authoritative && keys_complete;
     free(keys);
 }
 

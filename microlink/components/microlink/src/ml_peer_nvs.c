@@ -17,6 +17,7 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "nvs.h"
+#include <stdlib.h>
 #include <string.h>
 
 static const char *TAG = "ml_peer_nvs";
@@ -87,7 +88,28 @@ static void load_table(void) {
         memset(s_table, 0, sizeof(peer_nvs_table_t));
         s_table->magic = PEER_NVS_MAGIC;
         s_table->version = PEER_NVS_VERSION;
+        return;
     }
+
+    /* Renumber the entries by recency, counted back from the clock modulo
+     * 2^16: a counter above the clock was written before the clock wrapped
+     * (older builds let it wrap), so it is the oldest, not the newest. After
+     * this the counters are 1..count in order and the clock is count; the
+     * preload and the LRU eviction compare plain values. The blob format is
+     * unchanged; the next write stores the renumbered table. */
+    if (s_table->count > ML_NVS_MAX_PEERS) s_table->count = ML_NVS_MAX_PEERS;
+    uint16_t rank[ML_NVS_MAX_PEERS];
+    for (int i = 0; i < s_table->count; i++) {
+        uint16_t age_i = (uint16_t)(s_table->lru_clock - s_table->entries[i].lru_counter);
+        uint16_t r = 1;
+        for (int j = 0; j < s_table->count; j++) {
+            uint16_t age_j = (uint16_t)(s_table->lru_clock - s_table->entries[j].lru_counter);
+            if (age_j > age_i || (age_j == age_i && j < i)) r++;
+        }
+        rank[i] = r;
+    }
+    for (int i = 0; i < s_table->count; i++) s_table->entries[i].lru_counter = rank[i];
+    s_table->lru_clock = s_table->count;
 }
 
 static esp_err_t flush_table(void) {
@@ -134,6 +156,12 @@ void ml_peer_nvs_deinit(void) {
         free(s_table);
         s_table = NULL;
     }
+}
+
+/* How many clock ticks ago an entry was used. Modulo 2^16, so it stays
+ * right when the 16-bit clock wraps between two renumberings. */
+static uint16_t lru_age(uint16_t counter) {
+    return (uint16_t)(s_table->lru_clock - counter);
 }
 
 esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
@@ -195,11 +223,15 @@ esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
         s_table->entries[slot] = entry;
         s_table->count++;
     } else {
-        /* LRU eviction: find entry with lowest lru_counter */
+        /* LRU eviction: the entry with the greatest age, counted back from
+         * the clock modulo 2^16 (correct across a wrap as well) */
         int lru_idx = 0;
         uint16_t min_lru = s_table->entries[0].lru_counter;
+        uint16_t max_age = lru_age(s_table->entries[0].lru_counter);
         for (int i = 1; i < s_table->count; i++) {
-            if (s_table->entries[i].lru_counter < min_lru) {
+            uint16_t age = lru_age(s_table->entries[i].lru_counter);
+            if (age > max_age) {
+                max_age = age;
                 min_lru = s_table->entries[i].lru_counter;
                 lru_idx = i;
             }
@@ -223,10 +255,23 @@ int ml_peer_nvs_load_all(ml_peer_t *peers, int max_peers) {
     if (!s_initialized || !peers || !s_table) return 0;
     if (s_table->count == 0) return 0;
 
+    /* The most recently used entries first (smallest age, see lru_age()). The cache
+     * holds more peers than the table; taking them in table order loaded
+     * whichever came first, often peers not seen for a long time. */
+    bool *taken = calloc(s_table->count, sizeof(bool));
+    if (!taken) return 0;
+
     int loaded = 0;
-    for (int i = 0; i < s_table->count && loaded < max_peers; i++) {
+    while (loaded < max_peers) {
+        int i = -1;
+        for (int j = 0; j < s_table->count; j++) {
+            if (taken[j] || s_table->entries[j].vpn_ip == 0) continue;
+            if (i < 0 || lru_age(s_table->entries[j].lru_counter) <
+                         lru_age(s_table->entries[i].lru_counter)) i = j;
+        }
+        if (i < 0) break;
+        taken[i] = true;
         peer_nvs_entry_t *entry = &s_table->entries[i];
-        if (entry->vpn_ip == 0) continue;
 
         ml_peer_t *p = &peers[loaded];
         memset(p, 0, sizeof(ml_peer_t));
@@ -260,6 +305,7 @@ int ml_peer_nvs_load_all(ml_peer_t *peers, int max_peers) {
         ESP_LOGI(TAG, "Loaded cached peer: %s (%s)", p->hostname, ip_str);
     }
 
+    free(taken);
     ESP_LOGI(TAG, "Loaded %d cached peers from NVS", loaded);
     return loaded;
 }
