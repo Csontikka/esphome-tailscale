@@ -10,6 +10,9 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Documentation
+- **README: with self-hosted Headscale, use 0.29.8 or newer if any device on the tailnet runs Tailscale 1.106 or newer.** Older Headscale versions make those clients try a hybrid (post-quantum) WireGuard handshake that this device cannot answer, so they cannot reach the device. Tailscale SaaS is not affected.
+
 ## [0.5.38] — 2026-12-06
 
 ### Changed
