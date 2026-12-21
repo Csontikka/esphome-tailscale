@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.39] — 2026-12-21
+
 ### Fixed
 
 - **Builds with ESPHome 2026.12 again, with ESP-IDF 5.5 pinned.** ESPHome 2026.12 leaves ESP-IDF's cJSON component out of the build, so the component failed with `Failed to resolve component 'json' required by component 'microlink'`; it is now added back. ESPHome 2026.12 also builds with ESP-IDF 6 by default, which this component does not support yet (ESP-IDF 6 removed mbedTLS functions it uses): pin `version: 5.5.6` under `esp32:` → `framework:`. The config check now says so instead of failing later in the compiler. `example.yaml` and `example-dev.yaml` pin it; see the README requirements.
