@@ -8,7 +8,7 @@ esp32:
     type: esp-idf
     # ESPHome 2026.12+ defaults to ESP-IDF 6, which this component does not
     # support yet. Pin ESP-IDF 5.5 (remove once ESP-IDF 6 is supported).
-    # Older ESPHome (already on ESP-IDF 5) may not know 5.5.6: drop the line.
+    # ESPHome before 2026.10 does not know 5.5.6 (it uses ESP-IDF 5 anyway): drop the line.
     version: 5.5.6
     sdkconfig_options:
       # CONFIG_LOG_MAXIMUM_LEVEL_INFO and CONFIG_LOG_TAG_LEVEL_IMPL are now

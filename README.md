@@ -80,7 +80,7 @@ Boards currently verified:
       type: esp-idf
       version: 5.5.6
   ```
-  Older ESPHome versions already use ESP-IDF 5 and may not know `5.5.6` ("Framework version not recognized"): leave the `version:` line out there.
+  The pin works from ESPHome 2026.10. Older versions already use ESP-IDF 5 and do not know `5.5.6` ("Framework version not recognized"): leave the `version:` line out there.
 - **Network connectivity — WiFi *or* Ethernet.** The component needs a network, not WiFi specifically; a `wifi:` or an `ethernet:` block (e.g. W5500 / LAN8720 boards such as the Waveshare ESP32-S3-ETH) both work. A config with neither is rejected at validation.
 - **Home Assistant** with the ESPHome integration enabled
 - A **Tailscale account** (or a self-hosted [Headscale](https://github.com/juanfont/headscale) instance)
