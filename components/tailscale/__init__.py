@@ -14,7 +14,7 @@ from esphome.components import binary_sensor, text_sensor, sensor
 
 try:
     from esphome.components.esp32 import idf_version
-except ImportError:  # ESPHome before 2026.4: always ESP-IDF 5, nothing to check
+except ImportError:  # ESPHome before 2026.4: always ESP-IDF 5
     idf_version = None
 
 CODEOWNERS = ["@esphome-tailscale"]
@@ -24,14 +24,7 @@ AUTO_LOAD = ["binary_sensor", "text_sensor", "sensor", "button", "switch", "text
 
 def _idf_at_least_6():
     """True when building on ESP-IDF 6 or later (mbedTLS 4)."""
-    try:
-        from esphome.components.esp32 import idf_version
-    except ImportError:  # older ESPHome: ESP-IDF 5 only
-        return False
-    try:
-        return idf_version() >= cv.Version(6, 0, 0)
-    except (KeyError, AttributeError):
-        return False
+    return idf_version is not None and idf_version() >= cv.Version(6, 0, 0)
 
 
 def _validate_network(config):
@@ -47,23 +40,7 @@ def _validate_network(config):
     return config
 
 
-def _validate_idf_version(config):
-    """ESP-IDF 6 is not supported yet: microlink uses mbedTLS APIs that IDF 6
-    (mbedTLS 4) removed. ESPHome 2026.12 builds with IDF 6 by default."""
-    if idf_version is None:
-        return config
-    version = idf_version()
-    if version >= cv.Version(6, 0, 0):
-        raise cv.Invalid(
-            f"The tailscale component does not support ESP-IDF {version} yet "
-            "(ESP-IDF 6 removed mbedTLS functions it uses). Pin ESP-IDF 5.5 under "
-            "esp32: -> framework: with 'version: 5.5.6'. See the README "
-            "(ESPHome 2026.12 and newer)."
-        )
-    return config
-
-
-FINAL_VALIDATE_SCHEMA = cv.All(_validate_network, _validate_idf_version)
+FINAL_VALIDATE_SCHEMA = _validate_network
 
 CONF_AUTH_KEY = "auth_key"
 CONF_HOSTNAME = "hostname"
@@ -166,11 +143,13 @@ async def to_code(config):
     # excludes by default to save compile time — re-enable it. (TLS uses the
     # mbedtls certificate bundle already enabled below.)
     include_builtin_idf_component("esp_http_client")
-    # microlink parses the control-plane JSON with ESP-IDF's cJSON ("json"
-    # component). ESPHome 2026.12 excludes it by default (ESPHome itself uses
+    # microlink parses the control-plane JSON with cJSON. ESP-IDF 5 bundles it as
+    # "json", which ESPHome 2026.12 excludes by default (ESPHome itself uses
     # ArduinoJson): without this the build stops with "Failed to resolve
-    # component 'json' required by component 'microlink'".
-    include_builtin_idf_component("json")
+    # component 'json' required by component 'microlink'". On ESP-IDF 6 it comes
+    # from the component registry (microlink's idf_component.yml).
+    if not _idf_at_least_6():
+        include_builtin_idf_component("json")
 
     # microlink sizes the static `ml_peer_t peers[ML_MAX_PEERS]` array at compile
     # time from CONFIG_ML_MAX_PEERS (default 16), and microlink_init() clamps the

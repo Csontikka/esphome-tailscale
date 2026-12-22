@@ -73,14 +73,7 @@ Boards currently verified:
 
 - **ESPHome 2026.3.1** or newer — **2026.11.0 or newer is recommended if you use `web_server:`** ([why](#the-device-reboots-with-a-stack-overflow-in-task-httpd-has-been-detected))
 - **ESP-IDF framework** (not Arduino) — this is enforced automatically by the package
-- **ESP-IDF 5.x** — ESP-IDF 6 is not supported yet (it removed mbedTLS functions the WireGuard/Noise code uses). **ESPHome 2026.12 and newer build with ESP-IDF 6 by default**, so pin ESP-IDF 5.5 under `esp32:`; without it the config check stops with a message saying so:
-  ```yaml
-  esp32:
-    framework:
-      type: esp-idf
-      version: 5.5.6
-  ```
-  The pin works from ESPHome 2026.10. Older versions already use ESP-IDF 5 and do not know `5.5.6` ("Framework version not recognized"): leave the `version:` line out there.
+- **ESP-IDF 5.x or 6.1** — whichever your ESPHome version uses by default works, no `version:` line needed (ESPHome 2026.12 and newer build with ESP-IDF 6.1.1). ESP-IDF 6 support is new and was tested on an ESP32-S3 with PSRAM; to stay on ESP-IDF 5.5, set `version: 5.5.6` under `esp32:` → `framework:` (ESPHome 2026.10 and newer).
 - **Network connectivity — WiFi *or* Ethernet.** The component needs a network, not WiFi specifically; a `wifi:` or an `ethernet:` block (e.g. W5500 / LAN8720 boards such as the Waveshare ESP32-S3-ETH) both work. A config with neither is rejected at validation.
 - **Home Assistant** with the ESPHome integration enabled
 - A **Tailscale account** (or a self-hosted [Headscale](https://github.com/juanfont/headscale) instance)
@@ -758,7 +751,7 @@ Several projects put Tailscale on an ESP32; they solve different problems, so he
 |---|---|---|
 | [CamM2325/microlink](https://github.com/CamM2325/microlink) | The C library this component is built on (ts2021, WireGuard, DERP, DISCO). | Upstream has been dormant since March 2026; the copy vendored here carries fixes from its forks and open pull requests, see [Development](#development). |
 | [Asimmimx/tailtiny](https://github.com/Asimmimx/tailtiny) | A maintained, renamed fork of microlink for ESP-IDF projects; tested on the ESP32-C3 without PSRAM. | A library, not an ESPHome component: you write the firmware. No Headscale support documented. |
-| [fugo101/microlink](https://github.com/fugo101/microlink) | A microlink fork for ESP-IDF 6 / mbedTLS 4, published on the ESP Component Registry. | Library for ESP-IDF 6 projects; ESPHome builds on ESP-IDF 5 for now. |
+| [fugo101/microlink](https://github.com/fugo101/microlink) | A microlink fork for ESP-IDF 6 / mbedTLS 4, published on the ESP Component Registry. | Library for plain ESP-IDF 6 projects. |
 | [alfs/tailscale-iot](https://github.com/alfs/tailscale-iot) | An ESPHome-based proof of concept for Headscale on the ESP32-C3. | Direct UDP only (no DERP relay), no activity since December 2025. |
 | [punnerud/tailscale-mpe-rust](https://github.com/punnerud/tailscale-mpe-rust), [0xdilo/tailscale-esp32](https://github.com/0xdilo/tailscale-esp32) | Independent Rust implementations of a Tailscale node for the ESP32-S3. | Rust firmware, not ESPHome; the second implements tailnet lock. |
 | [Csontikka/esp32-tailscale-subnet-router](https://github.com/Csontikka/esp32-tailscale-subnet-router) | Sibling project: an ESP32-S3 as a WiFi NAT + Tailscale subnet router / exit node, configured from a web UI. | For putting a whole LAN behind the ESP; this component is for the ESP itself as a node. The [KamilDz1990 fork](https://github.com/KamilDz1990/esphome-tailscale) of this component adds a subnet-gateway mode to ESPHome. |
