@@ -4202,6 +4202,7 @@ static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
                 if (ml->netinfo_dirty) do_send_endpoint_update(ml, noise);
             } else {
                 ESP_LOGW(TAG, "long-poll: %lu-byte message failed to parse", (unsigned long)size);
+                if (small_ram) ml->node_info_stale = true;   /* out of memory: like a skipped map */
             }
             consumed += 4 + size;
         }
@@ -4380,6 +4381,7 @@ void ml_coord_task(void *arg) {
                      * follow the updates, exactly as after the first fetch. */
                     ESP_LOGI(TAG, "No PSRAM: keeping the tailnet map of this run, not fetching it again");
                     ml->lp_full_map_owed = true;   /* the stream's first full map has to make up for it */
+                    ml->node_info_stale = true;    /* the key expiry may have changed during the outage */
                     fp_rc = 0;
                 } else {
                     fp_rc = do_map_exchange(ml, &noise, true);

@@ -363,7 +363,9 @@ uint8_t microlink_get_ctrl_nomem_streak(const microlink_t *ml);
  * without a fresh tailnet map - the fetch is skipped there after a reconnect
  * (it does not fit the heap in use), and the full map the stream sends instead
  * did not fit either. What changed while the connection was down (peers added,
- * removed or re-keyed) is then unknown; a full stop + start fetches it. */
+ * removed or re-keyed) is then unknown; a full stop + start fetches it. Also
+ * true when the node key's known expiry date passed after a map was skipped:
+ * the date may be outdated, so the map is fetched again first. */
 bool microlink_map_stale(const microlink_t *ml);
 
 /* eTaskState snapshot of the four internal worker tasks. Each field holds
