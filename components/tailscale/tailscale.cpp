@@ -481,9 +481,10 @@ void TailscaleComponent::loop() {
                (unsigned) CTRL_NOMEM_RESTART_AFTER);
       restart = true;
     } else if (microlink_map_stale(this->ml_)) {
-      // The control connection is back, but the full tailnet map did not fit
-      // the heap in use, so changes made while it was down would be missed.
-      ESP_LOGW(TAG, "Reconnected without a fresh tailnet map (no memory for it), restarting the VPN stack to fetch one");
+      // A full tailnet map did not fit the heap in use, and what it brought is
+      // needed: after a reconnect (changes made while the connection was down),
+      // or because the node key's known expiry date passed.
+      ESP_LOGW(TAG, "The tailnet map held is outdated (no memory for the last one), restarting the VPN stack to fetch it");
       restart = true;
     }
     if (restart) {
