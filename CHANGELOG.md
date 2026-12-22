@@ -10,6 +10,13 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Fixed
+
+- **An empty peer list received while the node key is expired no longer clears the peers.** The control plane does not show the tailnet to an expired key. If it answers with an empty list, the device no longer removes the known peers, neither from the peer table and its cache nor from the peers waiting for a free slot (v0.5.39). Partly taken from the Csontikka/microlink fork.
+- **Boards without PSRAM (e.g. ESP32-C3) notice an expired node key when its date passes.** The key replacement added in v0.5.17 did not work there, because the control plane's clock was not read in the small-memory mode. An expiry changed while connected may still only be noticed at the next registration, if the update does not fit in memory.
+- **A key expiry that was switched off is forgotten.** If the control plane stopped sending an expiry date, the device kept the old one until its next reboot and could replace a valid key when that date passed.
+- **The key expiry date is compared correctly when the control plane sends its time with a time zone offset.** The offset was ignored, so with a Headscale server not running in UTC the key could be replaced hours early or late.
+
 ## [0.5.39] — 2026-12-21
 
 ### Fixed
