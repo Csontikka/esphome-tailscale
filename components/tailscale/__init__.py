@@ -166,6 +166,13 @@ async def to_code(config):
     # sdkconfig so the compiled ceiling matches the runtime intent.
     add_idf_sdkconfig_option("CONFIG_ML_MAX_PEERS", config[CONF_MAX_PEERS])
 
+    # WireGuard allowed ranges per peer: the peer's own address plus one more,
+    # as before. microlink can hold more (one per subnet route a peer advertises,
+    # default 10 with PSRAM), but this component does not route traffic to a
+    # peer's subnets, so the extra entries would only cost RAM in every slot of
+    # the peer table.
+    add_idf_sdkconfig_option("CONFIG_ML_PEER_ALLOWED_IPS", 2)
+
     # Both MapResponse buffers are compile-time Kconfig sizes (microlink_internal.h
     # derives ML_H2_BUFFER_SIZE / ML_JSON_BUFFER_SIZE from them). One YAML knob
     # sets both - the Kconfig help says to keep them equal. Only emitted when the
