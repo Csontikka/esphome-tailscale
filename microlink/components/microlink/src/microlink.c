@@ -191,13 +191,23 @@ esp_err_t microlink_factory_reset(void) {
 static uint64_t s_tai_limit;                /* the stored time; 0 = not set up in this boot */
 
 static void tai64n_store_limit(uint64_t limit) {
+    static bool s_failed;                   /* one warning per run of failures: the caller retries every few seconds */
     nvs_handle_t h;
-    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
-    if (nvs_set_blob(h, "wg_tai_base", &limit, sizeof(limit)) == ESP_OK &&
-        nvs_set_u8(h, "wg_tai_ver", 1) == ESP_OK && nvs_commit(h) == ESP_OK) {
-        s_tai_limit = limit;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, "wg_tai_base", &limit, sizeof(limit));
+        if (err == ESP_OK) err = nvs_set_u8(h, "wg_tai_ver", 1);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
     }
-    nvs_close(h);
+    if (err == ESP_OK) {
+        s_tai_limit = limit;
+        s_failed = false;
+    } else if (!s_failed) {
+        s_failed = true;
+        ESP_LOGW(TAG, "Cannot store the handshake timestamp limit (%s): after a restart peers may"
+                 " ignore the device for a while", esp_err_to_name(err));
+    }
 }
 
 static void tai64n_init(void) {
