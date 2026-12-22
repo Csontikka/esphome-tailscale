@@ -3265,6 +3265,7 @@ void ml_wg_mgr_task(void *arg) {
                     ESP_LOGW(TAG, "WG netif address re-synced to control-plane VPN IP");
                 }
             }
+            ml_tai64n_keep_ahead();
             dump_wg_state_snapshot(ml);
             /* One line per 10 s instead of 2-10 lines per packet: keeps a
              * DISCO storm visible (and attributable to the budget) at INFO
