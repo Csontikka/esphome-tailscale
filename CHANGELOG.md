@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.40] — 2026-12-22
+
 ### Fixed
 
 - **An empty peer list received while the node key is expired no longer clears the peers.** The control plane does not show the tailnet to an expired key. If it answers with an empty list, the device no longer removes the known peers, neither from the peer table and its cache nor from the peers waiting for a free slot (v0.5.39). Partly taken from the Csontikka/microlink fork.
