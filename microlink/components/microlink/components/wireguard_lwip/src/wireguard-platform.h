@@ -73,10 +73,12 @@ void wireguard_tai64n_now(uint8_t *output);
 // Set the base seconds offset added to esp_timer_get_time() inside
 // wireguard_tai64n_now(). The higher layer must supply a value that is
 // strictly greater than the maximum timestamp emitted in any previous
-// boot (otherwise peers reject our handshakes as replays). Real SNTP
-// wall-clock is ideal; an NVS-persisted per-boot counter is the
-// fallback used by microlink when the clock has not yet synced.
+// boot (otherwise peers reject our handshakes as replays); microlink
+// keeps a time in NVS that none of them has reached (tai64n_init()).
 void wireguard_set_tai64n_base_seconds(uint64_t base_seconds);
+
+// The seconds a timestamp made now would carry (without the TAI64 offset).
+uint64_t wireguard_tai64n_seconds(void);
 
 // Is the system under load - i.e. should we generate cookie reply message in response to initiation messages
 bool wireguard_is_under_load();
