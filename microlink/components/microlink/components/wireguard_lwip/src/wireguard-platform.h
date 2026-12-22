@@ -49,7 +49,13 @@
 #else
 #define WIREGUARD_MAX_PEERS 16
 #endif
+// Allowed IP ranges per peer: its own address, 0.0.0.0/0 for the exit node, and
+// its subnet routes.
+#ifdef CONFIG_ML_PEER_ALLOWED_IPS
+#define WIREGUARD_MAX_SRC_IPS CONFIG_ML_PEER_ALLOWED_IPS
+#else
 #define WIREGUARD_MAX_SRC_IPS 2
+#endif
 
 // Per device limit on accepting (valid) initiation requests - per peer
 #define MAX_INITIATIONS_PER_SECOND	(2)

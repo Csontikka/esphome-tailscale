@@ -10,9 +10,16 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Changed
+
+- **WireGuard allowed ranges are replaced as a whole.** A peer's list of allowed ranges is now set in one step on the network thread, so a range the peer no longer advertises goes away while running instead of staying until the next restart. The number of ranges per peer stays 2 (the peer's address and one more): this component does not route traffic to a peer's subnets. Taken from the Csontikka/microlink fork.
+- **Peer list log lines say more.** The summary line of a full peer list counts only the peers that were newly left waiting for a free slot, and a list closed without its end marker says whether it went quiet or was still receiving entries. Taken from the Csontikka/microlink fork.
+
 ### Fixed
 
+- **The peer cache keeps its most-recently-used order on a long-running device.** Its 16-bit use counter is renumbered halfway instead of being left to wrap, so the order no longer depends on a comparison across the wrap. Taken from the Csontikka/microlink fork.
 - **Peers no longer ignore the device after a restart.** WireGuard peers drop a handshake whose timestamp is not newer than the last one they saw. The device stored the time its previous run had *started* from, not how far it got, so once its handshake clock was ahead of real time (after any boot without a clock, for example a power cut) every later restart began with timestamps the peers had already seen. Peers with a recent session then ignored its handshakes, session renewals included, until it had been up for longer than the previous time. The stored time is now kept ahead of the timestamps in use (one more NVS write per hour).
+
 
 ## [0.5.40] — 2026-12-22
 
