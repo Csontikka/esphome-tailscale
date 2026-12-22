@@ -14,6 +14,15 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 - **ESP-IDF 6 support** ([#96](https://github.com/Csontikka/esphome-tailscale/issues/96)). ESPHome 2026.12 builds with ESP-IDF 6.1.1 by default; the `version: 5.5.6` pin is no longer needed. On ESP-IDF 6 the Noise encryption and hashing use the PSA Crypto API (mbedTLS 4), cJSON comes from the component registry, and the WireGuard device is kept in lwIP netif client data, because ESP-IDF 6.1 misreads `netif->state` of interfaces it did not create ([espressif/esp-idf#19263](https://github.com/espressif/esp-idf/issues/19263)). ESP-IDF 5 builds keep the previous code paths. Tested on an ESP32-S3 with PSRAM.
 
+## [0.5.40] — 2026-12-22
+
+### Fixed
+
+- **An empty peer list received while the node key is expired no longer clears the peers.** The control plane does not show the tailnet to an expired key. If it answers with an empty list, the device no longer removes the known peers, neither from the peer table and its cache nor from the peers waiting for a free slot (v0.5.39). Partly taken from the Csontikka/microlink fork.
+- **Boards without PSRAM (e.g. ESP32-C3) notice an expired node key when its date passes.** The key replacement added in v0.5.17 did not work there, because the control plane's clock was not read in the small-memory mode. An expiry changed while connected may still only be noticed at the next registration, if the update does not fit in memory. If the known date passes after such an update, the VPN restarts once to read the current state instead of replacing the key.
+- **A key expiry that was switched off is forgotten.** If the control plane stopped sending an expiry date, the device kept the old one until its next reboot and could replace a valid key when that date passed.
+- **The key expiry date is compared correctly when the control plane sends its time with a time zone offset.** The offset was ignored, so with a Headscale server not running in UTC the key could be replaced hours early or late.
+
 ## [0.5.39] — 2026-12-21
 
 ### Fixed

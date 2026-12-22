@@ -1912,7 +1912,10 @@ static bool queue_peer_list_marker(microlink_t *ml, int action, bool authoritati
     return true;
 }
 
-static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
+/* peers_requested: the response answers the session's first map request, so a
+ * missing "Peers" means an empty tailnet. Later long-poll responses may leave
+ * "Peers" out although the tailnet has peers (it asks with OmitPeers=true). */
+static void parse_peers_from_map_response(microlink_t *ml, cJSON *root, bool peers_requested) {
     /* Set when this call opened a peer list (not in the one-at-a-time path,
      * which frames the whole list itself). */
     bool list_open = false;
@@ -1923,6 +1926,16 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
      * PeersRemoved entry, a patch) is lost on its way to wg_mgr: the table
      * then lacks part of it, and the response does not count as applied. */
     bool intact = true;
+    /* While the node key is expired the control plane may answer with the
+     * node and no peers (or an empty list), which is not the tailnet: such a
+     * list sweeps nothing and does not count as applied. Node.Expired of this
+     * response counts as well as the kept flag. */
+    bool self_expired = ml->key_expired;
+    {
+        cJSON *self = cJSON_GetObjectItem(root, "Node");
+        cJSON *ex = self ? cJSON_GetObjectItem(self, "Expired") : NULL;
+        if (ex && cJSON_IsTrue(ex)) self_expired = true;
+    }
 
     /* Retry a lost count marker. Not while the one-at-a-time path has a list
      * open: the marker would close that list early (map_sliced_peers retries
@@ -1977,7 +1990,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
      * no-PSRAM path (parsed one at a time) only knows the full key list at
      * the end and sweeps there; a full table is covered by the offline-peer
      * eviction in add_peer(). */
-    if (authoritative) {
+    if (authoritative && !self_expired) {
         int swept = 0;
         for (int i = 0; i < ML_MAX_PEERS; i++) {
             if (!ml->peers[i].active) continue;
@@ -2309,8 +2322,11 @@ check_removed:
      * without "Peers" and counts through ML_PEER_NETMAP_EMPTY. The calls
      * map_sliced_peers() makes for single peers send no marker. */
     if (s_peers_sliced) return;
+    if (self_expired && (authoritative || (s_sliced_end_pending && s_sliced_end_authoritative))) {
+        ESP_LOGW(TAG, "Peer list with an expired node key — peers missing from it are kept");
+    }
     if (list_open) {
-        bool applied = authoritative && !s_list_add_lost && intact;
+        bool applied = authoritative && !s_list_add_lost && intact && !self_expired;
         if (authoritative && s_list_add_lost) {
             ESP_LOGW(TAG, "Peer list: not every listed peer was queued — not treated as complete");
         }
@@ -2321,7 +2337,7 @@ check_removed:
         /* The one-at-a-time path's list: closed here, after this message's
          * PeersRemoved and patches. */
         s_sliced_end_pending = false;
-        bool applied = s_sliced_end_authoritative && !s_list_add_lost && intact;
+        bool applied = s_sliced_end_authoritative && !s_list_add_lost && intact && !self_expired;
         if (s_sliced_end_authoritative && s_list_add_lost) {
             ESP_LOGW(TAG, "Peer list: not every listed peer was queued — not treated as complete");
         }
@@ -2330,9 +2346,9 @@ check_removed:
             ml->netmap_count_pending = true;
         }
     } else {
-        bool applied = peers && authoritative && !s_list_add_lost && intact;
-        bool empty_netmap = !peers && intact && cJSON_GetObjectItem(root, "Node") &&
-                            !removed && !patches;
+        bool applied = peers && authoritative && !s_list_add_lost && intact && !self_expired;
+        bool empty_netmap = peers_requested && !peers && intact && !self_expired &&
+                            cJSON_GetObjectItem(root, "Node") && !removed && !patches;
         if ((applied || empty_netmap) &&
             !queue_peer_list_marker(ml, ML_PEER_NETMAP_EMPTY, false, 0)) {
             ml->netmap_count_pending = true;
@@ -2711,7 +2727,8 @@ static bool map_find_member(const char *json, size_t len, const char *name, ml_j
 
 /* A root object with only the small members the consumers look up by name. */
 static cJSON *map_parse_small_root(char *json, size_t len) {
-    static const char *const keep[] = { "Node", "PeersRemoved", "PeersChangedPatch" };
+    static const char *const keep[] = { "Node", "PeersRemoved", "PeersChangedPatch",
+                                       "ControlTime" /* self_node_expiry() */ };
     ml_json_object it;
     ml_json_slice k, v;
     if (!ml_json_object_init(&it, (ml_json_slice){json, json + len})) return NULL;
@@ -2794,7 +2811,7 @@ static void map_sliced_peers(microlink_t *ml) {
         cJSON *chunk = cJSON_CreateObject();
         cJSON *arr = chunk ? cJSON_AddArrayToObject(chunk, "PeersChanged") : NULL;
         if (arr && cJSON_AddItemToArray(arr, peer)) {
-            parse_peers_from_map_response(ml, chunk);
+            parse_peers_from_map_response(ml, chunk, false);
         } else {
             cJSON_Delete(peer);
             keys_complete = false;
@@ -2806,7 +2823,10 @@ static void map_sliced_peers(microlink_t *ml) {
     ESP_LOGI(TAG, "MapResponse: %d peers (%s, parsed one at a time)", count,
              authoritative ? "full list" : "PeersChanged");
 
-    if (authoritative && keys_complete) {
+    /* Not with an expired node key: see self_expired in
+     * parse_peers_from_map_response() (the caller has read this message's
+     * Node already). */
+    if (authoritative && keys_complete && !ml->key_expired) {
         int swept = 0;
         for (int i = 0; i < ML_MAX_PEERS; i++) {
             if (!ml->peers[i].active) continue;
@@ -2830,7 +2850,7 @@ static void map_sliced_peers(microlink_t *ml) {
             }
         }
         if (swept > 0) ESP_LOGI(TAG, "Peer sweep: %d stale peer(s) removed", swept);
-    } else if (authoritative) {
+    } else if (authoritative && !keys_complete) {
         ESP_LOGW(TAG, "Peer sweep skipped: the peer list could not be read completely");
     }
     /* END goes out after the rest of the message (PeersRemoved, patches) has
@@ -3383,7 +3403,7 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
 
     /* Parse peers */
     map_sliced_peers(ml);            /* small-RAM mode only (#48); no-op otherwise */
-    parse_peers_from_map_response(ml, map_json);
+    parse_peers_from_map_response(ml, map_json, true);
 
     /* Parse the DERPMap (regions + nodes) and refresh the netcheck /
      * home-region policy — logic shared with the streaming long-poll path
@@ -3594,8 +3614,8 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
  * once per socket read. See the reassembly note on microlink_t::lp_acc. */
 /* ISO 8601 "YYYY-MM-DDTHH:MM:SS[.frac]Z" -> Unix epoch seconds (no leap seconds). */
 static bool iso8601_to_epoch(const char *str, int64_t *out) {
-    int yr, mo, dy, hr, mn, sc;
-    if (!str || sscanf(str, "%d-%d-%dT%d:%d:%d", &yr, &mo, &dy, &hr, &mn, &sc) < 6)
+    int yr, mo, dy, hr, mn, sc, n = 0;
+    if (!str || sscanf(str, "%d-%d-%dT%d:%d:%d%n", &yr, &mo, &dy, &hr, &mn, &sc, &n) < 6)
         return false;
     int64_t days = 0;
     for (int y = 1970; y < yr; y++)
@@ -3606,7 +3626,15 @@ static bool iso8601_to_epoch(const char *str, int64_t *out) {
         if (m == 2 && (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0))) days++;
     }
     days += dy - 1;
-    *out = days * 86400 + hr * 3600 + mn * 60 + sc;
+    /* RFC 3339 zone: "Z" or +hh:mm / -hh:mm, after optional fractional
+     * seconds. Headscale sends ControlTime in the server's own zone. */
+    const char *z = str + n;
+    if (*z == '.') { z++; while (*z >= '0' && *z <= '9') z++; }
+    int zh, zm, offset = 0;
+    if ((*z == '+' || *z == '-') && sscanf(z + 1, "%2d:%2d", &zh, &zm) == 2) {
+        offset = (zh * 3600 + zm * 60) * (*z == '-' ? -1 : 1);
+    }
+    *out = days * 86400 + hr * 3600 + mn * 60 + sc - offset;
     return true;
 }
 
@@ -3626,6 +3654,17 @@ static int64_t control_now(const microlink_t *ml) {
  * re-registration after that finds out. */
 static void check_key_expired(microlink_t *ml, bool expired_flag) {
     int64_t cnow = control_now(ml);
+    if (!expired_flag && ml->node_info_stale && !ml->restart_requested &&
+        ml->key_expiry_epoch > 0 && cnow > 0 && cnow >= ml->key_expiry_epoch) {
+        /* The date passed, but a later map was skipped for lack of memory and
+         * may have extended the key or switched its expiry off. Do not
+         * replace a key that may be valid: a restart fetches the current
+         * state, and registration replaces the key if it did expire. */
+        ESP_LOGW(TAG, "Key expiry passed, but a newer map was skipped - fetching the map again");
+        ml->key_expiry_epoch = 0;
+        ml->map_stale = true;
+        return;
+    }
     bool expired = expired_flag ||
                    (ml->key_expiry_epoch > 0 && cnow > 0 && cnow >= ml->key_expiry_epoch);
     if (expired && !ml->key_expired && !ml->restart_requested) {
@@ -3634,7 +3673,8 @@ static void check_key_expired(microlink_t *ml, bool expired_flag) {
         ml_rotate_node_key(ml);
         ml->restart_requested = true;   /* once per instance: the new one registers with the new key */
     }
-    ml->key_expired = expired;
+    /* Once a key was replaced the flag stays: this instance only waits for its restart. */
+    ml->key_expired = expired || ml->key_expired;
 }
 
 /* MapResponse.ControlTime + our Node's KeyExpiry/Expired - from the initial map and from
@@ -3647,7 +3687,8 @@ static void self_node_expiry(microlink_t *ml, cJSON *resp, cJSON *node) {
         ml->control_time_rx_ms = ml_get_time_ms();
     }
     bool expired_flag = false;
-    if (node) {
+    if (cJSON_IsObject(node)) {
+        ml->node_info_stale = false;
         cJSON *key_expiry = cJSON_GetObjectItem(node, "KeyExpiry");
         if (key_expiry && cJSON_IsString(key_expiry) && iso8601_to_epoch(key_expiry->valuestring, &epoch)) {
             if (epoch != ml->key_expiry_epoch) {
@@ -3655,6 +3696,11 @@ static void self_node_expiry(microlink_t *ml, cJSON *resp, cJSON *node) {
                 ESP_LOGI(TAG, "Key expiry: %s (epoch %lld, control clock %lld)", key_expiry->valuestring,
                          (long long)epoch, (long long)control_now(ml));
             }
+        } else if (!key_expiry && ml->key_expiry_epoch != 0) {
+            /* Node is always sent complete: no KeyExpiry = the key no longer
+             * expires. Kept, the old date would replace a valid key. */
+            ESP_LOGI(TAG, "Key expiry: none");
+            ml->key_expiry_epoch = 0;
         }
         cJSON *expired = cJSON_GetObjectItem(node, "Expired");
         expired_flag = expired && cJSON_IsTrue(expired);
@@ -3687,7 +3733,7 @@ static void apply_long_poll_map(microlink_t *ml, cJSON *update_json) {
 
     /* Parse peer updates */
     map_sliced_peers(ml);            /* small-RAM mode only (#48); no-op otherwise */
-    parse_peers_from_map_response(ml, update_json);
+    parse_peers_from_map_response(ml, update_json, false);
 
     /* The DERPMap can arrive on the stream too - Headscale >= 0.26 delivers the ENTIRE initial
      * netmap here (the non-streaming fetch returns an empty body, see do_map_exchange). Parse it
@@ -3756,6 +3802,7 @@ static bool lp_acc_append(microlink_t *ml, const uint8_t *data, size_t len) {
                              (unsigned)size,
                              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
                              (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+                    ml->node_info_stale = true;   /* see check_key_expired() */
                     if (ml->lp_full_map_owed) {
                         /* #90: this was the map that stood in for the fetch
                          * skipped at the reconnect. Without it nothing brings
@@ -4155,6 +4202,7 @@ static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
                 if (ml->netinfo_dirty) do_send_endpoint_update(ml, noise);
             } else {
                 ESP_LOGW(TAG, "long-poll: %lu-byte message failed to parse", (unsigned long)size);
+                if (small_ram) ml->node_info_stale = true;   /* out of memory: like a skipped map */
             }
             consumed += 4 + size;
         }
@@ -4333,6 +4381,7 @@ void ml_coord_task(void *arg) {
                      * follow the updates, exactly as after the first fetch. */
                     ESP_LOGI(TAG, "No PSRAM: keeping the tailnet map of this run, not fetching it again");
                     ml->lp_full_map_owed = true;   /* the stream's first full map has to make up for it */
+                    ml->node_info_stale = true;    /* the key expiry may have changed during the outage */
                     fp_rc = 0;
                 } else {
                     fp_rc = do_map_exchange(ml, &noise, true);
