@@ -158,8 +158,9 @@ void ml_peer_nvs_deinit(void) {
     }
 }
 
-/* How many clock ticks ago an entry was used. Modulo 2^16, so it stays
- * right when the 16-bit clock wraps between two renumberings. */
+/* How many clock ticks ago an entry was used. load_table() and
+ * ml_peer_nvs_save() renumber the entries before the 16-bit clock can wrap,
+ * so no counter is above the clock and the difference is a plain age. */
 static uint16_t lru_age(uint16_t counter) {
     return (uint16_t)(s_table->lru_clock - counter);
 }
@@ -167,7 +168,23 @@ static uint16_t lru_age(uint16_t counter) {
 esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
     if (!s_initialized || !peer || !s_table) return ESP_ERR_INVALID_STATE;
 
-    /* Advance LRU clock */
+    /* Advance the LRU clock. It is 16 bits: well before it wraps, renumber
+     * the entries by rank so that the order survives and the clock restarts
+     * just above them. Halfway, so that a stored table is also far from the
+     * wrap for an older build, which let the clock wrap. */
+    if (s_table->lru_clock >= 0x8000) {
+        uint16_t rank[ML_NVS_MAX_PEERS];
+        for (int i = 0; i < s_table->count; i++) {
+            uint16_t r = 1;
+            for (int j = 0; j < s_table->count; j++) {
+                if (s_table->entries[j].lru_counter < s_table->entries[i].lru_counter ||
+                    (s_table->entries[j].lru_counter == s_table->entries[i].lru_counter && j < i)) r++;
+            }
+            rank[i] = r;
+        }
+        for (int i = 0; i < s_table->count; i++) s_table->entries[i].lru_counter = rank[i];
+        s_table->lru_clock = s_table->count;
+    }
     s_table->lru_clock++;
 
     /* Build entry */
@@ -223,21 +240,20 @@ esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
         s_table->entries[slot] = entry;
         s_table->count++;
     } else {
-        /* LRU eviction: the entry with the greatest age, counted back from
-         * the clock modulo 2^16 (correct across a wrap as well) */
+        /* LRU eviction: the entry with the greatest age */
         int lru_idx = 0;
-        uint16_t min_lru = s_table->entries[0].lru_counter;
+        uint16_t evict_lru = s_table->entries[0].lru_counter;
         uint16_t max_age = lru_age(s_table->entries[0].lru_counter);
         for (int i = 1; i < s_table->count; i++) {
             uint16_t age = lru_age(s_table->entries[i].lru_counter);
             if (age > max_age) {
                 max_age = age;
-                min_lru = s_table->entries[i].lru_counter;
+                evict_lru = s_table->entries[i].lru_counter;
                 lru_idx = i;
             }
         }
         ESP_LOGI(TAG, "LRU evict: %s (slot=%d lru=%d)",
-                 s_table->entries[lru_idx].hostname_short, lru_idx, min_lru);
+                 s_table->entries[lru_idx].hostname_short, lru_idx, evict_lru);
         s_table->entries[lru_idx] = entry;
         slot = lru_idx;
     }
