@@ -130,6 +130,9 @@ static inline void ml_cpu_heavy_end(UBaseType_t prio) { (void)prio; }
 /* WG RX 8->32 (2026-05-27): download-direction frames arrive in bursts via DERP;
  * depth 8 overflowed and silently dropped → TCP loss → exit-node throughput
  * collapse. ml_rx_packet_t is small (ptr+len+meta); 32 is ~1KB internal. */
+#define ML_WG_RX_WAIT_MS        10   /* net_io: wait for the next packet of a WireGuard burst */
+#define ML_WG_RX_BURST          32   /* net_io: packets before the other sockets get a look */
+#define ML_WG_RX_BURST_MS       40   /* net_io: ... or this long, whichever comes first */
 #define ML_WG_RX_QUEUE_DEPTH    32
 #define ML_STUN_RX_QUEUE_DEPTH  4
 #define ML_COORD_CMD_QUEUE_DEPTH 4

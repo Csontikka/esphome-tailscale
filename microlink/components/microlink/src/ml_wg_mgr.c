@@ -3124,6 +3124,9 @@ void ml_wg_mgr_task(void *arg) {
     uint32_t disco_rx_10s = 0;          /* DISCO packets processed, per 10 s summary */
     uint32_t budget_hits_10s = 0;       /* iterations that hit the DISCO burst/time budget with work left */
     uint64_t budget_start_ms = 0;
+    uint64_t last_rest_ms = ml_get_time_ms();   /* last time the task slept on purpose */
+    #define WG_MGR_REST_EVERY_MS    30   /* without a rest for this long ... */
+    #define WG_MGR_REST_MS          3    /* ... sleep this long, whatever is queued */
     #define WG_MGR_BUDGET_LEFT(ms) ((ml_get_time_ms() - budget_start_ms) < (ms))
 
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
@@ -3245,10 +3248,12 @@ void ml_wg_mgr_task(void *arg) {
          * was busy. 2026-05-27. Bounded like the first drain, with its own
          * window so the slow periodic work above cannot starve it (#46). */
         budget_start_ms = ml_get_time_ms();
-        for (int n = 0; n < WG_MGR_WG_BURST && WG_MGR_BUDGET_LEFT(WG_MGR_WG_BUDGET_MS) &&
-                        xQueueReceive(ml->wg_rx_queue, &wg_pkt, 0) == pdTRUE; n++) {
+        int wg_n = 0;
+        for (; wg_n < WG_MGR_WG_BURST && WG_MGR_BUDGET_LEFT(WG_MGR_WG_BUDGET_MS) &&
+                        xQueueReceive(ml->wg_rx_queue, &wg_pkt, 0) == pdTRUE; wg_n++) {
             process_wg_packet(ml, &wg_pkt);
         }
+        bool wg_capped = wg_n >= WG_MGR_WG_BURST || !WG_MGR_BUDGET_LEFT(WG_MGR_WG_BUDGET_MS);
 
         /* Throughput-collapse diag: full state snapshot every 10 s. */
         if (now - last_snapshot_ms >= 10000) {
@@ -3281,13 +3286,33 @@ void ml_wg_mgr_task(void *arg) {
             last_snapshot_ms = now;
         }
 
-        /* Yield - 10ms loop rate for minimum packet processing latency.
-         * Each wake is cheap: queue check + event bits check, no crypto.
-         * This sleep is what hands the core to lower-priority tasks; the
-         * budgets above guarantee it is reached every iteration (#46). */
-        vTaskDelay(pdMS_TO_TICKS(10));
+        /* Wait for the next WireGuard packet, at most 10 ms (the old fixed
+         * loop rate, which still paces the periodic work above). A fixed 10 ms
+         * sleep held every received packet for ~12 ms on average, and acks for
+         * uploads ~50 ms, which throttled TCP through the tunnel. If the drains
+         * above stopped on their burst/time budget with packets still queued,
+         * sleep one tick instead: that sleep is what hands the core to
+         * lower-priority tasks, and the budgets guarantee it is reached (#46).
+         *
+         * Neither of the two is a guaranteed sleep: a packet that arrives just
+         * before the peek makes it return at once, and a DISCO drain that used
+         * up its budget does not set wg_capped. So when the task has not rested
+         * for WG_MGR_REST_EVERY_MS it sleeps WG_MGR_REST_MS regardless, which
+         * leaves lower-priority tasks (ESPHome's loopTask on the same core)
+         * about a tenth of the core under any mix of traffic. */
+        uint64_t now_ms = ml_get_time_ms();
+        if (now_ms - last_rest_ms >= WG_MGR_REST_EVERY_MS) {
+            vTaskDelay(pdMS_TO_TICKS(WG_MGR_REST_MS));
+            last_rest_ms = ml_get_time_ms();
+        } else if (wg_capped) {
+            vTaskDelay(1);
+        } else if (xQueuePeek(ml->wg_rx_queue, &wg_pkt, pdMS_TO_TICKS(10)) != pdTRUE) {
+            last_rest_ms = ml_get_time_ms();   /* waited the full 10 ms */
+        }
     }
     #undef WG_MGR_BUDGET_LEFT
+    #undef WG_MGR_REST_EVERY_MS
+    #undef WG_MGR_REST_MS
 
     /* Shutdown WireGuard interface. ml->wg_netif goes NULL first so the
      * zero-copy input path and the accessors stop looking at the netif

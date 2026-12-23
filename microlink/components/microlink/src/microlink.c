@@ -494,9 +494,15 @@ bsd_socket_fallback:
         int tos = 0xB8;  /* DSCP 46 = EF, TOS byte = 46 << 2 = 184 */
         setsockopt(ml->disco_sock4, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
 
-        /* Set non-blocking for select() in net_io */
-        int flags = ml_fcntl(ml->disco_sock4, F_GETFL, 0);
-        ml_fcntl(ml->disco_sock4, F_SETFL, flags | O_NONBLOCK);
+        /* net_io waits for the next packet of a WireGuard burst in recvfrom()
+         * itself, so the socket blocks for at most ML_WG_RX_WAIT_MS. Where the
+         * timeout cannot be set (AT modem sockets) it stays non-blocking and
+         * net_io goes back to select() after each packet. */
+        struct timeval rx_wait = { .tv_sec = 0, .tv_usec = ML_WG_RX_WAIT_MS * 1000 };
+        if (setsockopt(ml->disco_sock4, SOL_SOCKET, SO_RCVTIMEO, &rx_wait, sizeof(rx_wait)) < 0) {
+            int flags = ml_fcntl(ml->disco_sock4, F_GETFL, 0);
+            ml_fcntl(ml->disco_sock4, F_SETFL, flags | O_NONBLOCK);
+        }
 
         /* Record the actual bound port (getsockname not wrapped — AT sockets use stored port) */
         struct sockaddr_in local_addr;
