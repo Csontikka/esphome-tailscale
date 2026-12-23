@@ -1674,6 +1674,7 @@ err_t wireguardif_init(struct netif *netif) {
 
 						result = ERR_OK;
 					} else {
+						crypto_zero(device, sizeof(struct wireguard_device));
 						mem_free(device);
 						device = NULL;
 						result = ERR_ARG;
@@ -1721,6 +1722,7 @@ err_t wireguardif_init(struct netif *netif) {
 
 								result = ERR_OK;
 							} else {
+								crypto_zero(device, sizeof(struct wireguard_device));
 								mem_free(device);
 								device = NULL;
 								udp_remove(udp);

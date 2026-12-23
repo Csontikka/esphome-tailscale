@@ -16,8 +16,11 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ### Changed
 
-- **The control channel and the relay connection no longer depend on mbedTLS for encryption and random numbers, on ESP-IDF 5 too.** The control channel (Noise) now uses the ChaCha20-Poly1305 code that WireGuard already uses, and the relay (DERP) TLS connection takes its random bytes from the chip's hardware generator directly. This is what lets one code path work on mbedTLS 3 (ESP-IDF 5) and mbedTLS 4 (ESP-IDF 6). Nothing changes on the wire. Taken from the Csontikka/microlink fork.
-- **A control-plane handshake reply of the wrong length is rejected.** The reply must be exactly 48 bytes; a longer one was accepted before. Taken from the Csontikka/microlink fork.
+- **The control channel no longer uses mbedTLS for its encryption, on ESP-IDF 5 too.** The control channel (Noise) now uses the ChaCha20-Poly1305 code that WireGuard already uses, so one code path works on mbedTLS 3 (ESP-IDF 5) and mbedTLS 4 (ESP-IDF 6). On ESP-IDF 5 the relay (DERP) TLS connection now takes its random bytes from the chip's hardware generator instead of a separate mbedTLS random-number generator; the TLS itself is still mbedTLS. The WireGuard device is looked up from a small table instead of `netif->state` on ESP-IDF 5 as well. Nothing changes on the wire. Taken from the Csontikka/microlink fork.
+
+### Fixed
+
+- **A control-plane handshake reply of the wrong length is rejected.** The reply must be exactly 48 bytes; a longer one is now refused before it is decrypted. Taken from the Csontikka/microlink fork.
 
 ## [0.5.41] — 2026-12-22
 
