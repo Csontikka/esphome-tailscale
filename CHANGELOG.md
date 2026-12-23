@@ -10,6 +10,10 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Fixed
+
+- **A device identity that could not be saved to flash is reported instead of logged as saved.** The results of the NVS writes were ignored: with a full or failing NVS the log said "Keys saved to NVS", and after the next reboot the device came up as a new node. Each failed save is now logged as an error that says the identity will not survive a reboot. The public keys are also computed from the private keys at boot, so one that is missing in flash, or belongs to an older key because a save was cut short, no longer matters. Existing identities are kept.
+
 ## [0.5.46] — 2026-12-23
 
 ### Fixed
