@@ -53,6 +53,29 @@ static void generate_keypair(uint8_t *private_key, uint8_t *public_key) {
     ml_x25519_base(public_key, private_key, 1);
 }
 
+/* Load a keypair from NVS, or generate one; returns false when generated. The
+ * public key is computed from the private one, not read: the stored copy can be
+ * missing, or belong to an older key if a save was cut short. */
+static bool load_keypair(nvs_handle_t nvs, const char *pri_name,
+                         uint8_t *private_key, uint8_t *public_key) {
+    size_t len = 32;
+    if (nvs_get_blob(nvs, pri_name, private_key, &len) == ESP_OK && len == 32) {
+        ml_x25519_base(public_key, private_key, 1);
+        return true;
+    }
+    generate_keypair(private_key, public_key);
+    ESP_LOGI(TAG, "Generated new key (%s)", pri_name);
+    return false;
+}
+
+static esp_err_t save_keypair(nvs_handle_t nvs, const char *pri_name, const char *pub_name,
+                              const uint8_t *private_key, const uint8_t *public_key) {
+    esp_err_t err = nvs_set_blob(nvs, pri_name, private_key, 32);
+    if (err == ESP_OK) err = nvs_set_blob(nvs, pub_name, public_key, 32);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    return err;
+}
+
 static esp_err_t load_or_generate_keys(microlink_t *ml) {
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
@@ -65,57 +88,31 @@ static esp_err_t load_or_generate_keys(microlink_t *ml) {
         return ESP_OK;
     }
 
-    size_t key_len = 32;
-    bool need_save = false;
-
-    /* Machine key */
-    if (nvs_get_blob(nvs, NVS_KEY_MACHINE_PRI, ml->machine_private_key, &key_len) != ESP_OK) {
-        generate_keypair(ml->machine_private_key, ml->machine_public_key);
-        need_save = true;
-        ESP_LOGI(TAG, "Generated new machine key");
-    } else {
-        key_len = 32;
-        nvs_get_blob(nvs, NVS_KEY_MACHINE_PUB, ml->machine_public_key, &key_len);
+    const struct {
+        const char *pri_name, *pub_name;
+        uint8_t *pri, *pub;
+    } keys[] = {
+        { NVS_KEY_MACHINE_PRI, NVS_KEY_MACHINE_PUB, ml->machine_private_key, ml->machine_public_key },
+        { NVS_KEY_WG_PRI, NVS_KEY_WG_PUB, ml->wg_private_key, ml->wg_public_key },
+        { NVS_KEY_DISCO_PRI, NVS_KEY_DISCO_PUB, ml->disco_private_key, ml->disco_public_key },
+    };
+    bool generated = false;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        if (load_keypair(nvs, keys[i].pri_name, keys[i].pri, keys[i].pub)) continue;
+        generated = true;
+        err = save_keypair(nvs, keys[i].pri_name, keys[i].pub_name, keys[i].pri, keys[i].pub);
+        if (err != ESP_OK) {
+            /* The key works until the next reboot; after that the device is a
+             * new node and needs a valid auth key to register again. */
+            ESP_LOGE(TAG, "Could not save %s (%s): this identity will not survive a reboot",
+                     keys[i].pri_name, esp_err_to_name(err));
+        }
     }
-
-    /* WireGuard key */
-    key_len = 32;
-    if (nvs_get_blob(nvs, NVS_KEY_WG_PRI, ml->wg_private_key, &key_len) != ESP_OK) {
-        generate_keypair(ml->wg_private_key, ml->wg_public_key);
-        need_save = true;
-        ESP_LOGI(TAG, "Generated new WireGuard key");
-    } else {
-        key_len = 32;
-        nvs_get_blob(nvs, NVS_KEY_WG_PUB, ml->wg_public_key, &key_len);
-    }
-
-    /* DISCO key */
-    key_len = 32;
-    if (nvs_get_blob(nvs, NVS_KEY_DISCO_PRI, ml->disco_private_key, &key_len) != ESP_OK) {
-        generate_keypair(ml->disco_private_key, ml->disco_public_key);
-        need_save = true;
-        ESP_LOGI(TAG, "Generated new DISCO key");
-    } else {
-        key_len = 32;
-        nvs_get_blob(nvs, NVS_KEY_DISCO_PUB, ml->disco_public_key, &key_len);
-    }
-
-    if (need_save) {
-        nvs_set_blob(nvs, NVS_KEY_MACHINE_PRI, ml->machine_private_key, 32);
-        nvs_set_blob(nvs, NVS_KEY_MACHINE_PUB, ml->machine_public_key, 32);
-        nvs_set_blob(nvs, NVS_KEY_WG_PRI, ml->wg_private_key, 32);
-        nvs_set_blob(nvs, NVS_KEY_WG_PUB, ml->wg_public_key, 32);
-        nvs_set_blob(nvs, NVS_KEY_DISCO_PRI, ml->disco_private_key, 32);
-        nvs_set_blob(nvs, NVS_KEY_DISCO_PUB, ml->disco_public_key, 32);
-        nvs_commit(nvs);
-        ESP_LOGI(TAG, "Keys saved to NVS");
-    } else {
-        ESP_LOGI(TAG, "Keys loaded from NVS");
-    }
-    /* All three keypairs survived = persistent identity. Surfaced to
+    /* All three private keys survived = persistent identity. Surfaced to
      * applications via microlink_diag_t so the UI can tell the operator
      * whether the device is registered-but-stale vs genuinely fresh. */
-    ml->identity_persistent = !need_save;
+    ml->identity_persistent = !generated;
+    ESP_LOGI(TAG, "Keys %s", generated ? "generated" : "loaded from NVS");
 
     nvs_close(nvs);
     return ESP_OK;
@@ -132,9 +129,9 @@ void ml_rotate_node_key(microlink_t *ml) {
         ESP_LOGW(TAG, "NVS open failed (%d), the new node key is not persisted", err);
         return;
     }
-    nvs_set_blob(nvs, NVS_KEY_WG_PRI, ml->wg_private_key, 32);
-    nvs_set_blob(nvs, NVS_KEY_WG_PUB, ml->wg_public_key, 32);
-    nvs_commit(nvs);
+    err = save_keypair(nvs, NVS_KEY_WG_PRI, NVS_KEY_WG_PUB, ml->wg_private_key, ml->wg_public_key);
+    if (err != ESP_OK)
+        ESP_LOGE(TAG, "Could not save the new node key (%s): it will not survive a reboot", esp_err_to_name(err));
     nvs_close(nvs);
 }
 

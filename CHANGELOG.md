@@ -13,6 +13,7 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 ### Fixed
 
 - **A restart of the VPN no longer starts the new instance while the old one is still being torn down.** The wait for the old instance was limited to 30 s, but stopping it can take about 35 s when a task is slow to exit (up to 15 s to stop, 5 s to settle, up to 15 s more in the final cleanup). After 30 s the component went ahead, so for a few seconds two instances could run at the same time. The limit is now 45 s.
+- **A device identity that could not be saved to flash is reported instead of logged as saved.** The results of the NVS writes were ignored: with a full or failing NVS the log said "Keys saved to NVS", and after the next reboot the device came up as a new node. Each failed save is now logged as an error that says the identity will not survive a reboot. The public keys are also computed from the private keys at boot, so one that is missing in flash, or belongs to an older key because a save was cut short, no longer matters. Existing identities are kept.
 
 ## [0.5.46] — 2026-12-23
 
