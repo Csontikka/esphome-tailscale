@@ -28,12 +28,18 @@ set(REQUIRES
     esp_timer
     lwip
     mbedtls
-    json
-    driver
+    esp_driver_uart
+    esp_driver_gpio
     esp_driver_tsens
     esp_http_server
     esp-tls
 )
+
+# cJSON: built into IDF 5 as "json". IDF 6 removed it; there it comes from the
+# component registry (espressif/cjson, see idf_component.yml).
+if(IDF_VERSION_MAJOR LESS 6)
+    list(APPEND REQUIRES json)
+endif()
 
 idf_component_register(
     SRCS ${SRCS}

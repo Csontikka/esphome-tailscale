@@ -43,6 +43,16 @@ jobs:
           wifi_password: "DummyPassword"
           EOF
 
+      - name: Test the component from this checkout, not from main
+        run: |
+          cat >> example.yaml << 'EOF'
+          external_components:
+            - source:
+                type: local
+                path: components
+              components: [tailscale]
+          EOF
+
       - name: Validate example.yaml
         run: esphome config example.yaml
 
@@ -106,6 +116,16 @@ jobs:
           tailscale_auth_key: "tskey-auth-dummy-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
           wifi_ssid: "DummySSID"
           wifi_password: "DummyPassword"
+          EOF
+
+      - name: Test the component from this checkout, not from main
+        run: |
+          cat >> example.yaml << 'EOF'
+          external_components:
+            - source:
+                type: local
+                path: components
+              components: [tailscale]
           EOF
 
       - name: Compile example.yaml

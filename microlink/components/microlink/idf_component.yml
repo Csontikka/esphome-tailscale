@@ -1,0 +1,7 @@
+## cJSON for IDF 6 and later. On IDF 5 the built-in "json" component is used
+## (see CMakeLists.txt), and this dependency is skipped.
+dependencies:
+  espressif/cjson:
+    version: "^1.7.19"
+    rules:
+      - if: "idf_version >=6.0"

@@ -175,11 +175,16 @@ bool wireguardif_is_wireguard_packet(const uint8_t *data, size_t len);
 // Shutdown WireGuard interface - cancels all timers before freeing resources
 // MUST be called before netif_remove/mem_free to prevent use-after-free in wireguardif_tmr
 void wireguardif_shutdown(struct netif *netif);
+
+// The device behind a WireGuard netif, or NULL. Use this, not netif->state:
+// that field belongs to esp_netif and stays NULL on a WireGuard netif.
+struct wireguard_device;
+struct wireguard_device *wireguardif_device(const struct netif *netif);
 
 // Release the WireGuard device behind the netif (the struct wireguard_device
 // wireguardif_init allocated: every peer's keypairs and handshake state).
 // Cancels the timer, removes the internal UDP PCB if the device owns one,
-// zeroes the key material and frees the struct; netif->state becomes NULL.
+// zeroes the key material and frees the struct; wireguardif_device() becomes NULL.
 // Call after the netif is down and removed, before freeing the netif itself.
 // Safe to call twice.
 void wireguardif_free(struct netif *netif);

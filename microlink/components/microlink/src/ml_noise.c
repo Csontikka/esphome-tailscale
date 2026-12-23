@@ -17,8 +17,6 @@
 #include "microlink_internal.h"
 #include "esp_log.h"
 #include "esp_random.h"
-#include "mbedtls/chacha20.h"
-#include "mbedtls/chachapoly.h"
 #include <string.h>
 
 static const char *TAG = "ml_noise";
@@ -28,6 +26,10 @@ static const char *TAG = "ml_noise";
 
 /* BLAKE2s from wireguard-lwip (RFC 7693 reference implementation) */
 #include "blake2s.h"
+
+/* ChaCha20-Poly1305 from wireguard-lwip (RFC 8439). mbedTLS 4 (IDF 6) no
+ * longer has a public ChaCha20-Poly1305 API. */
+#include "chacha20poly1305.h"
 
 /* Tailscale control plane server public key */
 static const uint8_t TAILSCALE_SERVER_PUBLIC_KEY[32] = {
@@ -149,68 +151,25 @@ static void noise_mix_key(uint8_t ck[32], uint8_t k[32], const uint8_t *dh_outpu
  * ChaCha20-Poly1305 AEAD (Noise uses 64-bit nonce, padded to 96-bit)
  * ========================================================================== */
 
-static int chacha20poly1305_encrypt(const uint8_t *key, uint64_t nonce,
-                                      const uint8_t *ad, size_t ad_len,
-                                      const uint8_t *plaintext, size_t pt_len,
-                                      uint8_t *ciphertext) {
-    /* Tailscale nonce: 4 bytes zeros + 8 bytes BIG-endian counter
-     * Matches Go: binary.BigEndian.PutUint64(n[4:], counter)
-     * V1 uses __builtin_bswap64 for the same effect */
-    uint8_t nonce_bytes[12];
-    memset(nonce_bytes, 0, 4);
-    nonce_bytes[4]  = (nonce >> 56) & 0xFF;
-    nonce_bytes[5]  = (nonce >> 48) & 0xFF;
-    nonce_bytes[6]  = (nonce >> 40) & 0xFF;
-    nonce_bytes[7]  = (nonce >> 32) & 0xFF;
-    nonce_bytes[8]  = (nonce >> 24) & 0xFF;
-    nonce_bytes[9]  = (nonce >> 16) & 0xFF;
-    nonce_bytes[10] = (nonce >> 8) & 0xFF;
-    nonce_bytes[11] = nonce & 0xFF;
-
-    mbedtls_chachapoly_context ctx;
-    mbedtls_chachapoly_init(&ctx);
-    mbedtls_chachapoly_setkey(&ctx, key);
-
+/* The nonce is 4 zero bytes + the counter in BIG-endian order (Go:
+ * binary.BigEndian.PutUint64(n[4:], counter)). The wireguard-lwip functions
+ * write the counter in little-endian order, hence the byte swap. */
+static void noise_aead_encrypt(const uint8_t *key, uint64_t nonce,
+                               const uint8_t *ad, size_t ad_len,
+                               const uint8_t *plaintext, size_t pt_len,
+                               uint8_t *ciphertext) {
     /* ciphertext layout: encrypted_data(pt_len) + tag(16) */
-    int ret = mbedtls_chachapoly_encrypt_and_tag(&ctx,
-                pt_len, nonce_bytes, ad, ad_len,
-                plaintext, ciphertext, ciphertext + pt_len);
-
-    mbedtls_chachapoly_free(&ctx);
-    return ret;
+    chacha20poly1305_encrypt(ciphertext, plaintext, pt_len, ad, ad_len,
+                             __builtin_bswap64(nonce), key);
 }
 
-static int chacha20poly1305_decrypt(const uint8_t *key, uint64_t nonce,
-                                      const uint8_t *ad, size_t ad_len,
-                                      const uint8_t *ciphertext, size_t ct_len,
-                                      uint8_t *plaintext) {
-    if (ct_len < 16) return -1;
-
-    /* Tailscale nonce: 4 bytes zeros + 8 bytes BIG-endian counter */
-    uint8_t nonce_bytes[12];
-    memset(nonce_bytes, 0, 4);
-    nonce_bytes[4]  = (nonce >> 56) & 0xFF;
-    nonce_bytes[5]  = (nonce >> 48) & 0xFF;
-    nonce_bytes[6]  = (nonce >> 40) & 0xFF;
-    nonce_bytes[7]  = (nonce >> 32) & 0xFF;
-    nonce_bytes[8]  = (nonce >> 24) & 0xFF;
-    nonce_bytes[9]  = (nonce >> 16) & 0xFF;
-    nonce_bytes[10] = (nonce >> 8) & 0xFF;
-    nonce_bytes[11] = nonce & 0xFF;
-
-    size_t payload_len = ct_len - 16;
-    const uint8_t *tag = ciphertext + payload_len;
-
-    mbedtls_chachapoly_context ctx;
-    mbedtls_chachapoly_init(&ctx);
-    mbedtls_chachapoly_setkey(&ctx, key);
-
-    int ret = mbedtls_chachapoly_auth_decrypt(&ctx,
-                payload_len, nonce_bytes, ad, ad_len,
-                tag, ciphertext, plaintext);
-
-    mbedtls_chachapoly_free(&ctx);
-    return ret;
+/* Returns true only if the tag is valid. On false, plaintext is not written. */
+static bool noise_aead_decrypt(const uint8_t *key, uint64_t nonce,
+                               const uint8_t *ad, size_t ad_len,
+                               const uint8_t *ciphertext, size_t ct_len,
+                               uint8_t *plaintext) {
+    return chacha20poly1305_decrypt(plaintext, ciphertext, ct_len, ad, ad_len,
+                                    __builtin_bswap64(nonce), key);
 }
 
 /* ============================================================================
@@ -292,9 +251,9 @@ esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out
     memset(dh_output, 0, 32);
 
     /* s: Encrypt and send static public key (32 + 16 MAC = 48 bytes) */
-    chacha20poly1305_encrypt(k, 0, state->h, 32,
-                              state->local_static_public, 32,
-                              out + pos);
+    noise_aead_encrypt(k, 0, state->h, 32,
+                       state->local_static_public, 32,
+                       out + pos);
     noise_mix_hash(state->h, out + pos, 48);
     pos += 48;
 
@@ -304,8 +263,8 @@ esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out
     memset(dh_output, 0, 32);
 
     /* Empty payload encrypted (just the 16-byte auth tag) */
-    chacha20poly1305_encrypt(k, 0, state->h, 32,
-                              NULL, 0, out + pos);
+    noise_aead_encrypt(k, 0, state->h, 32,
+                       NULL, 0, out + pos);
     noise_mix_hash(state->h, out + pos, 16);
     pos += 16;
 
@@ -325,8 +284,11 @@ esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out
  * Matches v1's noise_read_message_2() exactly.
  */
 esp_err_t ml_noise_read_msg2(ml_noise_state_t *state, const uint8_t *msg, size_t len) {
-    if (len < 32 + 16) {
-        ESP_LOGE(TAG, "Noise msg2 too short: %d (need >= 48)", (int)len);
+    /* Exactly ephemeral + tag: the IK response carries no payload (Go:
+     * controlbase, a fixed 51-byte response). A longer one would be decrypted
+     * into the NULL plaintext pointer below. */
+    if (len != 32 + 16) {
+        ESP_LOGE(TAG, "Noise msg2 has the wrong length: %d (need 48)", (int)len);
         return ESP_FAIL;
     }
 
@@ -351,9 +313,9 @@ esp_err_t ml_noise_read_msg2(ml_noise_state_t *state, const uint8_t *msg, size_t
 
     /* Decrypt payload (should be empty for IK — just 16-byte auth tag) */
     size_t ciphertext_len = len - offset;
-    if (chacha20poly1305_decrypt(k, 0, state->h, 32,
-                                  msg + offset, ciphertext_len,
-                                  NULL) != 0) {
+    if (!noise_aead_decrypt(k, 0, state->h, 32,
+                            msg + offset, ciphertext_len,
+                            NULL)) {
         ESP_LOGE(TAG, "Noise msg2 auth tag verification failed");
         memset(k, 0, 32);
         return ESP_ERR_INVALID_MAC;
@@ -379,11 +341,7 @@ esp_err_t ml_noise_encrypt(const uint8_t *key, uint64_t nonce,
                             const uint8_t *ad, size_t ad_len,
                             const uint8_t *plaintext, size_t pt_len,
                             uint8_t *ciphertext) {
-    if (chacha20poly1305_encrypt(key, nonce, ad, ad_len,
-                                  plaintext, pt_len, ciphertext) != 0) {
-        ESP_LOGE(TAG, "Noise encrypt failed");
-        return ESP_FAIL;
-    }
+    noise_aead_encrypt(key, nonce, ad, ad_len, plaintext, pt_len, ciphertext);
     return ESP_OK;
 }
 
@@ -391,8 +349,8 @@ esp_err_t ml_noise_decrypt(const uint8_t *key, uint64_t nonce,
                             const uint8_t *ad, size_t ad_len,
                             const uint8_t *ciphertext, size_t ct_len,
                             uint8_t *plaintext) {
-    if (chacha20poly1305_decrypt(key, nonce, ad, ad_len,
-                                  ciphertext, ct_len, plaintext) != 0) {
+    if (!noise_aead_decrypt(key, nonce, ad, ad_len,
+                            ciphertext, ct_len, plaintext)) {
         ESP_LOGE(TAG, "Noise decrypt failed (nonce=%llu)", (unsigned long long)nonce);
         return ESP_ERR_INVALID_MAC;
     }

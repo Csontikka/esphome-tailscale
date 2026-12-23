@@ -122,7 +122,12 @@ static esp_err_t wifi_start(void)
     if (!s_ctx.wifi_netif) {
         s_ctx.wifi_netif = esp_netif_create_default_wifi_sta();
         wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-        ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+        /* From IDF 6 a second esp_wifi_init() returns INVALID_STATE instead
+         * of ESP_OK: the application has already initialised Wi-Fi. */
+        esp_err_t init_err = esp_wifi_init(&cfg);
+        if (init_err != ESP_ERR_INVALID_STATE) {
+            ESP_ERROR_CHECK(init_err);
+        }
         ESP_ERROR_CHECK(esp_event_handler_instance_register(
             WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL, NULL));
         ESP_ERROR_CHECK(esp_event_handler_instance_register(
