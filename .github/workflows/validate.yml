@@ -66,7 +66,7 @@ jobs:
             board: esp32-s3-devkitc-1
             framework:
               type: esp-idf
-              version: 5.5.6  # ESP-IDF 6 is not supported yet (see README)
+              version: 5.5.6  # the package pulls the component from main; keep this until main supports ESP-IDF 6
           packages:
             tailscale:
               url: https://github.com/${{ github.repository }}
@@ -84,6 +84,12 @@ jobs:
 
   compile:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # default = whatever the current ESPHome release builds with (ESP-IDF 6.1
+        # from 2026.12); 5.5.6 keeps the ESP-IDF 5 code paths compiled.
+        idf: [default, "5.5.6"]
     # esphome compile pulls the ESP-IDF toolchain and builds the full
     # firmware including the vendored microlink component. Schema-level
     # issues are caught in `validate` above — this job is the net that
@@ -106,9 +112,9 @@ jobs:
           path: |
             ~/.platformio
             .esphome
-          key: esphome-compile-${{ runner.os }}-${{ hashFiles('components/tailscale/__init__.py', 'microlink/components/microlink/CMakeLists.txt') }}
+          key: esphome-compile-${{ runner.os }}-${{ matrix.idf }}-${{ hashFiles('components/tailscale/__init__.py', 'microlink/components/microlink/CMakeLists.txt') }}
           restore-keys: |
-            esphome-compile-${{ runner.os }}-
+            esphome-compile-${{ runner.os }}-${{ matrix.idf }}-
 
       - name: Create dummy secrets
         run: |
@@ -127,6 +133,12 @@ jobs:
                 path: components
               components: [tailscale]
           EOF
+
+      - name: Pin ESP-IDF ${{ matrix.idf }}
+        if: matrix.idf != 'default'
+        run: |
+          sed -i 's/^    type: esp-idf$/    type: esp-idf\n    version: ${{ matrix.idf }}/' example.yaml
+          grep -q 'version: ${{ matrix.idf }}' example.yaml
 
       - name: Compile example.yaml
         run: esphome compile example.yaml
