@@ -668,6 +668,9 @@ struct microlink_s {
     /* Symmetric NAT detection */
     uint16_t stun_secondary_port;   /* Mapped port from second STUN server */
     bool stun_nat_checked;          /* true if symmetric NAT check completed */
+    uint32_t stun_nat_ref_ip;       /* STUN server of the first mapping the check compares against */
+    uint16_t stun_nat_ref_port;     /* our mapped port as that server saw it */
+    uint8_t stun_nat_tries;         /* probes sent to a second server for the check */
     bool nat_mapping_varies;        /* true = symmetric NAT (direct won't work) */
 
     /* DERP map (parsed from MapResponse, owned by coord task) */

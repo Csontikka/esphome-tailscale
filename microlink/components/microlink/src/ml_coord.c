@@ -4223,6 +4223,26 @@ static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
     return 1;
 }
 
+/* Symmetric NAT check: probe a STUN server other than the one the first
+ * mapping came from. Limited, so a network that blocks the second server is
+ * not probed forever; the check then stays open and no NAT type is reported. */
+#define ML_STUN_NAT_CHECK_TRIES 5
+static void send_nat_check_probe(microlink_t *ml) {
+    if (ml->stun_nat_checked || ml->stun_nat_ref_ip == 0) return;
+    if (ml->stun_nat_tries >= ML_STUN_NAT_CHECK_TRIES) return;
+    uint32_t ip = ml->stun_fallback_ip;
+    uint16_t port = ML_STUN_FALLBACK_PORT;
+    if (ip == 0 || ip == ml->stun_nat_ref_ip) {
+        ip = ml->stun_primary_ip;
+        port = ML_STUN_PRIMARY_PORT;
+    }
+    if (ip == 0 || ip == ml->stun_nat_ref_ip) return;   /* no second server known */
+    ml->stun_nat_tries++;
+    ml_stun_send_probe_to(ml, ip, port);
+    ESP_LOGI(TAG, "Sent STUN to a second server for NAT type detection (%u/%u)",
+             (unsigned)ml->stun_nat_tries, (unsigned)ML_STUN_NAT_CHECK_TRIES);
+}
+
 /* ============================================================================
  * Coordination Task Main Loop
  * ========================================================================== */
@@ -4292,6 +4312,12 @@ void ml_coord_task(void *arg) {
             ml_stun_resolve_servers(ml);
             /* Reset retry state for fresh probe sequence */
             ml->stun_retry_count = 1;  /* First probe counts as attempt 1 */
+            /* An open NAT check starts over with the session: a new set of
+             * tries, and a reference mapping from this network. */
+            if (!ml->stun_nat_checked) {
+                ml->stun_nat_ref_ip = 0;
+                ml->stun_nat_tries = 0;
+            }
             ml->stun_using_fallback = false;
             ml->stun_last_probe_ms = ml_get_time_ms();
             /* Send first probe to Tailscale STUN primary (IPv4) */
@@ -4541,33 +4567,41 @@ void ml_coord_task(void *arg) {
                     /* Try IPv4 parse first */
                     if (ml_stun_parse_response(stun_pkt.data, stun_pkt.len,
                                                 &pub_ip, &pub_port)) {
-                        if (ml->stun_public_ip == 0) {
-                            /* First STUN result (primary server) */
-                            ml->stun_public_ip = pub_ip;
-                            ml->stun_public_port = pub_port;
-                            ml->stun_retry_count = 0;
-                            /* Send probe to fallback for symmetric NAT check */
-                            if (!ml->stun_nat_checked && ml->stun_fallback_ip) {
-                                ml_stun_send_probe_to(ml, ml->stun_fallback_ip,
-                                                       ML_STUN_FALLBACK_PORT);
-                                ESP_LOGI(TAG, "Sent STUN to fallback for NAT type detection");
-                            }
-                        } else if (!ml->stun_nat_checked) {
-                            /* Second STUN result (fallback) — compare ports */
-                            ml->stun_secondary_port = pub_port;
-                            ml->stun_nat_checked = true;
-                            if (ml->stun_public_port != pub_port) {
-                                ml->nat_mapping_varies = true;
-                                ESP_LOGW(TAG, "Symmetric NAT detected: port %u vs %u "
-                                         "(direct connections unlikely)",
-                                         ml->stun_public_port, pub_port);
+                        /* Symmetric NAT check: the mapped port as two DIFFERENT
+                         * STUN servers see it. The reply is matched to its
+                         * server by source address: the second reply used to
+                         * be taken for the other server's whatever it came
+                         * from, so a lost reply (the next one was the periodic
+                         * re-probe of the same server) or an unreachable
+                         * primary (both replies from the fallback) reported a
+                         * symmetric NAT as a cone NAT. */
+                        bool nat_compare = false;
+                        if (!ml->stun_nat_checked && stun_pkt.src_ip != 0) {
+                            if (ml->stun_nat_ref_ip == 0) {
+                                ml->stun_nat_ref_ip = stun_pkt.src_ip;
+                                ml->stun_nat_ref_port = pub_port;
+                                send_nat_check_probe(ml);
+                            } else if (stun_pkt.src_ip == ml->stun_nat_ref_ip) {
+                                ml->stun_nat_ref_port = pub_port;
                             } else {
-                                ml->nat_mapping_varies = false;
-                                ESP_LOGI(TAG, "Cone NAT: port %u consistent "
-                                         "(direct connections possible)", pub_port);
+                                nat_compare = true;
+                                ml->stun_secondary_port = pub_port;
+                                ml->stun_nat_checked = true;
+                                if (ml->stun_nat_ref_port != pub_port) {
+                                    ml->nat_mapping_varies = true;
+                                    ESP_LOGW(TAG, "Symmetric NAT detected: port %u vs %u "
+                                             "(direct connections unlikely)",
+                                             ml->stun_nat_ref_port, pub_port);
+                                } else {
+                                    ml->nat_mapping_varies = false;
+                                    ESP_LOGI(TAG, "Cone NAT: port %u consistent "
+                                             "(direct connections possible)", pub_port);
+                                }
                             }
-                        } else {
-                            /* Periodic re-probe — update primary result */
+                        }
+                        /* The reply that only served the comparison does not
+                         * replace the address in use (as before). */
+                        if (!nat_compare || ml->stun_public_ip == 0) {
                             ml->stun_public_ip = pub_ip;
                             ml->stun_public_port = pub_port;
                             ml->stun_retry_count = 0;
@@ -4590,11 +4624,11 @@ void ml_coord_task(void *arg) {
                             }
                             ml->stun_retry_count = 0;  /* Got a result, stop retrying */
                             ESP_LOGI(TAG, "STUN IPv6 result obtained, port %u", port6);
-                            /* Trigger NAT type check if not done yet */
-                            if (!ml->stun_nat_checked && ml->stun_fallback_ip) {
+                            /* The NAT check needs an IPv4 mapping: ask for one
+                             * if none has come in yet. */
+                            if (!ml->stun_nat_checked && ml->stun_nat_ref_ip == 0 && ml->stun_fallback_ip) {
                                 ml_stun_send_probe_to(ml, ml->stun_fallback_ip,
                                                        ML_STUN_FALLBACK_PORT);
-                                ESP_LOGI(TAG, "Sent STUN to fallback for NAT type detection");
                             }
                             parsed = true;
                         }
@@ -4656,6 +4690,9 @@ void ml_coord_task(void *arg) {
                             ml_stun_send_probe_ipv6(ml, ml->stun_primary_ip6, ML_STUN_PRIMARY_PORT);
                         }
                     }
+                    /* NAT check still open: its probe or the reply was lost.
+                     * Ask the second server again, a few times. */
+                    if (!ml->stun_nat_checked && ml->stun_nat_ref_ip) send_nat_check_probe(ml);
                     last_stun_ms = now;
                 }
 
