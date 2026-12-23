@@ -17,7 +17,6 @@
 #     board: esp32-s3-devkitc-1
 #     framework:
 #       type: esp-idf
-#       version: 5.5.6   # ESPHome 2026.12+ only: ESP-IDF 6 is not supported yet
 #
 #   packages:
 #     tailscale:

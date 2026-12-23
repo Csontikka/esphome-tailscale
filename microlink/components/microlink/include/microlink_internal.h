@@ -24,9 +24,8 @@
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "mbedtls/ssl.h"
-#include "mbedtls/entropy.h"
-#include "mbedtls/ctr_drbg.h"
 #include "esp_heap_caps.h"
+#include "esp_idf_version.h"
 /* Forward-declare esp_tls_t so we can hold a pointer without pulling in
  * the full esp_tls.h header (esp-tls REQUIRES added in CMakeLists). */
 struct esp_tls;
@@ -108,7 +107,13 @@ static inline void ml_cpu_heavy_end(UBaseType_t prio) { (void)prio; }
 #define ML_TASK_DERP_TX_PRIO    5
 #define ML_TASK_DERP_TX_CORE    0
 
+/* ESP-IDF 6 (mbedTLS 4 / PSA) uses about 1 KB more of this stack during the
+ * control-plane handshake: 12K left under 1 KB free against a Headscale server. */
+#if ESP_IDF_VERSION_MAJOR >= 6
+#define ML_TASK_COORD_STACK     (14 * 1024)
+#else
 #define ML_TASK_COORD_STACK     (12 * 1024)
+#endif
 #define ML_TASK_COORD_PRIO      5
 #define ML_TASK_COORD_CORE      ML_CORE(1)
 
@@ -517,8 +522,6 @@ typedef struct {
     int sockfd;                     /* Raw TCP socket */
     mbedtls_ssl_context ssl;        /* TLS context (owned exclusively by DERP I/O task) */
     mbedtls_ssl_config ssl_conf;
-    mbedtls_entropy_context entropy;
-    mbedtls_ctr_drbg_context ctr_drbg;
     bool connected;
     volatile bool rx_parked;        /* reader sets true when NOT touching the ssl context */
     uint64_t last_recv_ms;          /* For keepalive watchdog */

@@ -27,6 +27,7 @@
 #include "lwip/netdb.h"
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/error.h"
+#include "mbedtls/build_info.h"
 #include "mbedtls/x509_crt.h"
 #include "esp_crt_bundle.h"
 #include "nacl_box.h"
@@ -38,6 +39,23 @@ static const char *TAG = "ml_derp";
 
 /* Timeout for DERP connection handshake operations */
 #define DERP_CONNECT_TIMEOUT_MS  10000
+
+/* The reader and the writer task use one TLS context at the same time. In
+ * mbedTLS 4 every record goes through a PSA key slot, and the slot table is
+ * only locked when threading support is on (the IDF 6 default). */
+#if MBEDTLS_VERSION_NUMBER >= 0x04000000 && !defined(MBEDTLS_THREADING_C)
+#error "microlink on mbedTLS 4 needs CONFIG_MBEDTLS_THREADING_C=y"
+#endif
+
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+/* mbedTLS 3 (IDF 5) needs a random callback for TLS. mbedTLS 4 (IDF 6) removed
+ * mbedtls_ssl_conf_rng() and takes the random bytes from PSA by itself. */
+static int ml_derp_tls_rng(void *ctx, unsigned char *buf, size_t len) {
+    (void)ctx;
+    esp_fill_random(buf, len);
+    return 0;
+}
+#endif
 
 /* ============================================================================
  * Custom BIO callbacks for non-blocking TLS I/O
@@ -912,16 +930,9 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
      * zeroed or already-freed structs. */
     mbedtls_ssl_free(&ml->derp.ssl);
     mbedtls_ssl_config_free(&ml->derp.ssl_conf);
-    mbedtls_ctr_drbg_free(&ml->derp.ctr_drbg);
-    mbedtls_entropy_free(&ml->derp.entropy);
 
     mbedtls_ssl_init(&ml->derp.ssl);
     mbedtls_ssl_config_init(&ml->derp.ssl_conf);
-    mbedtls_entropy_init(&ml->derp.entropy);
-    mbedtls_ctr_drbg_init(&ml->derp.ctr_drbg);
-
-    mbedtls_ctr_drbg_seed(&ml->derp.ctr_drbg, mbedtls_entropy_func,
-                           &ml->derp.entropy, NULL, 0);
 
     mbedtls_ssl_config_defaults(&ml->derp.ssl_conf,
                                  MBEDTLS_SSL_IS_CLIENT,
@@ -936,7 +947,9 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     } else {
         mbedtls_ssl_conf_authmode(&ml->derp.ssl_conf, MBEDTLS_SSL_VERIFY_NONE);
     }
-    mbedtls_ssl_conf_rng(&ml->derp.ssl_conf, mbedtls_ctr_drbg_random, &ml->derp.ctr_drbg);
+#if MBEDTLS_VERSION_NUMBER < 0x04000000
+    mbedtls_ssl_conf_rng(&ml->derp.ssl_conf, ml_derp_tls_rng, NULL);
+#endif
     mbedtls_ssl_conf_read_timeout(&ml->derp.ssl_conf, DERP_CONNECT_TIMEOUT_MS);
 
     if (mbedtls_ssl_setup(&ml->derp.ssl, &ml->derp.ssl_conf) != 0) {
@@ -1271,8 +1284,6 @@ fail_tls:
      * would have defeated the endless-retry recovery entirely. */
     mbedtls_ssl_free(&ml->derp.ssl);
     mbedtls_ssl_config_free(&ml->derp.ssl_conf);
-    mbedtls_ctr_drbg_free(&ml->derp.ctr_drbg);
-    mbedtls_entropy_free(&ml->derp.entropy);
     ml_close_sock(sock);
     ml->derp.sockfd = -1;
     return ESP_FAIL;
@@ -1286,8 +1297,6 @@ void ml_derp_disconnect(microlink_t *ml) {
         mbedtls_ssl_close_notify(&ml->derp.ssl);
         mbedtls_ssl_free(&ml->derp.ssl);
         mbedtls_ssl_config_free(&ml->derp.ssl_conf);
-        mbedtls_ctr_drbg_free(&ml->derp.ctr_drbg);
-        mbedtls_entropy_free(&ml->derp.entropy);
         ml_close_sock(ml->derp.sockfd);
         ml->derp.sockfd = -1;
     }

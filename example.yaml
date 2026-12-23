@@ -6,10 +6,6 @@ esp32:
   board: esp32-s3-devkitc-1
   framework:
     type: esp-idf
-    # ESPHome 2026.12+ defaults to ESP-IDF 6, which this component does not
-    # support yet. Pin ESP-IDF 5.5 (remove once ESP-IDF 6 is supported).
-    # ESPHome before 2026.10 does not know 5.5.6 (it uses ESP-IDF 5 anyway): drop the line.
-    version: 5.5.6
 
 # Pull the tailscale component + all entities from the GitHub package.
 # This is exactly what an end user would do — guarantees the build output
