@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.45] — 2026-12-23
+
 ### Changed
 
 - **Traffic through the tunnel is faster.** Three changes taken from the Csontikka/microlink fork (contributed there by tburman): a burst of WireGuard packets is received without a `select()` call per packet; the WireGuard task wakes for the next packet instead of sleeping a fixed 10 ms, which had delayed every received packet and the acknowledgements of an upload; and ChaCha20-Poly1305 is faster (leaner C code, plus an assembly ChaCha20 block on the ESP32-S3). Measured with ESPHome 2026.12.2 on ESP-IDF 6.1.1, an upload through the tunnel (an OTA update over the tailnet): 58 → 63–66 KB/s on an ESP32-S3 and 72–78 → 82–86 KB/s on an ESP32-C3; under a ping flood more packets get through (S3 +17 %, C3 +28 %) and the average reply time drops (S3 about 217 → 194 ms, C3 about 230 → 143 ms). So that the faster wake-up cannot starve the rest of the firmware, the WireGuard task now rests 3 ms whenever it has gone 30 ms without a rest, and a receive burst ends after 40 ms at the latest.
