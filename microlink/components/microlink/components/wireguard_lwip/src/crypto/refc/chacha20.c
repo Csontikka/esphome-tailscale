@@ -99,44 +99,90 @@ static inline void INNER_BLOCK(uint32_t *block) {
 //	state += working_state
 //	return serialize(state)
 // end
-static void chacha20_block(struct chacha20_ctx *ctx, uint8_t *stream) {
-	uint32_t working_state[16];
+//
+// The working state lives in sixteen locals rather than an array behind a
+// pointer: on Xtensa GCC did not inline INNER_BLOCK, so every double round was
+// a call that loaded and stored the whole state, and a WireGuard packet cost
+// about 46 cycles per byte. The key stream is produced as words and XORed a
+// word at a time when both buffers are 4-byte aligned. Received WireGuard packets
+// nearly always are, sent ones often are not.
+static void chacha20_block(const uint32_t *s, uint32_t ks[16]) {
+	uint32_t x0 = s[0], x1 = s[1], x2 = s[2], x3 = s[3];
+	uint32_t x4 = s[4], x5 = s[5], x6 = s[6], x7 = s[7];
+	uint32_t x8 = s[8], x9 = s[9], x10 = s[10], x11 = s[11];
+	uint32_t x12 = s[12], x13 = s[13], x14 = s[14], x15 = s[15];
 	int i;
 
-	for (i = 0; i < 16; ++i) {
-		working_state[i] = ctx->state[i];
+	for (i = 0; i < 10; ++i) {
+		QUARTERROUND(x0, x4, x8, x12);
+		QUARTERROUND(x1, x5, x9, x13);
+		QUARTERROUND(x2, x6, x10, x14);
+		QUARTERROUND(x3, x7, x11, x15);
+		QUARTERROUND(x0, x5, x10, x15);
+		QUARTERROUND(x1, x6, x11, x12);
+		QUARTERROUND(x2, x7, x8, x13);
+		QUARTERROUND(x3, x4, x9, x14);
 	}
-
-	TWENTY_ROUNDS(working_state);
-
-	for (i = 0; i < 16; ++i) {
-		U32TO8_LITTLE(stream + (4 * i), PLUS(working_state[i], ctx->state[i]));
-	}
+	ks[0] = x0 + s[0]; ks[1] = x1 + s[1]; ks[2] = x2 + s[2]; ks[3] = x3 + s[3];
+	ks[4] = x4 + s[4]; ks[5] = x5 + s[5]; ks[6] = x6 + s[6]; ks[7] = x7 + s[7];
+	ks[8] = x8 + s[8]; ks[9] = x9 + s[9]; ks[10] = x10 + s[10]; ks[11] = x11 + s[11];
+	ks[12] = x12 + s[12]; ks[13] = x13 + s[13]; ks[14] = x14 + s[14]; ks[15] = x15 + s[15];
 }
 
-void chacha20(struct chacha20_ctx *ctx, uint8_t *out, const uint8_t *in, uint32_t len) {
-	uint8_t output[CHACHA20_BLOCK_SIZE];
-	int i;
+typedef uint32_t __attribute__((may_alias)) chacha20_word;
 
-	if (len) {
-		for (;;) {
-			chacha20_block(ctx, output);
-			// Word 12 is a block counter
+#ifdef __XTENSA__
+#include "sdkconfig.h"
+#if CONFIG_IDF_TARGET_ESP32S3 && __XTENSA_WINDOWED_ABI__
+#define CHACHA20_XTENSA_ASM 1
+// chacha20_xtensa.S
+void chacha20_xor_block_xtensa(const uint32_t state[16], chacha20_word *out, const chacha20_word *in);
+#endif
+#endif
+
+void chacha20(struct chacha20_ctx *ctx, uint8_t *out, const uint8_t *in, uint32_t len) {
+	uint32_t ks[16];
+	uint8_t stream[CHACHA20_BLOCK_SIZE];
+	uint32_t n, i;
+	const int words = (((uintptr_t)out | (uintptr_t)in) & 3) == 0
+		&& __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__;
+
+#ifdef CHACHA20_XTENSA_ASM
+	if (words) {
+		for (; len >= CHACHA20_BLOCK_SIZE; len -= CHACHA20_BLOCK_SIZE) {
+			chacha20_xor_block_xtensa(ctx->state, (chacha20_word *)out, (const chacha20_word *)in);
 			ctx->state[12] = PLUSONE(ctx->state[12]);
-			if (len <= 64) {
-				for (i = 0;i < len;++i) {
-					out[i] = in[i] ^ output[i];
-			    }
-			    return;
-			}
-			for (i = 0;i < 64;++i) {
-				out[i] = in[i] ^ output[i];
-			}
-			len -= 64;
-			out += 64;
-			in += 64;
+			out += CHACHA20_BLOCK_SIZE;
+			in += CHACHA20_BLOCK_SIZE;
 		}
+		if (!len) return;
 	}
+#endif
+	while (len) {
+		chacha20_block(ctx->state, ks);
+		// Word 12 is a block counter
+		ctx->state[12] = PLUSONE(ctx->state[12]);
+		n = len < CHACHA20_BLOCK_SIZE ? len : CHACHA20_BLOCK_SIZE;
+		if (words && n == CHACHA20_BLOCK_SIZE) {
+			chacha20_word *o = (chacha20_word *)out;
+			const chacha20_word *s = (const chacha20_word *)in;
+			for (i = 0; i < 16; ++i) {
+				o[i] = s[i] ^ ks[i];
+			}
+		} else {
+			for (i = 0; i < 16; ++i) {
+				U32TO8_LITTLE(stream + 4 * i, ks[i]);
+			}
+			for (i = 0; i < n; ++i) {
+				out[i] = in[i] ^ stream[i];
+			}
+		}
+		len -= n;
+		out += n;
+		in += n;
+	}
+	crypto_zero(ks, sizeof(ks));
+	crypto_zero(stream, sizeof(stream));
 }
 
 

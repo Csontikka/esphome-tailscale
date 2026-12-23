@@ -49,7 +49,8 @@ static pkt_type_t classify_packet(const uint8_t *data, size_t len) {
     return PKT_UNKNOWN;
 }
 
-static void route_udp_packet(microlink_t *ml, uint8_t *data, size_t len,
+/* Queue a received packet for its consumer; returns what kind it was. */
+static pkt_type_t route_udp_packet(microlink_t *ml, uint8_t *data, size_t len,
                               uint32_t src_ip, uint16_t src_port) {
     pkt_type_t type = classify_packet(data, len);
 
@@ -95,6 +96,7 @@ static void route_udp_packet(microlink_t *ml, uint8_t *data, size_t len,
         free(data);
         break;
     }
+    return type;
 }
 
 void ml_net_io_task(void *arg) {
@@ -146,13 +148,24 @@ void ml_net_io_task(void *arg) {
         }
         if (sel == 0) continue;  /* Timeout */
 
-        /* Process DISCO UDP socket */
+        /* Process DISCO UDP socket. It also carries the WireGuard data plane,
+         * and a select() per packet cost more CPU than receiving the packet, so
+         * after a WireGuard packet the next one is awaited in recvfrom() (up to
+         * ML_WG_RX_WAIT_MS) until the socket goes quiet. The burst limit keeps
+         * the STUN sockets below served while a transfer runs. */
         if (ml->disco_sock4 >= 0 && FD_ISSET(ml->disco_sock4, &read_fds)) {
-            struct sockaddr_in src_addr;
-            socklen_t addr_len = sizeof(src_addr);
-            int n = ml_recvfrom(ml->disco_sock4, udp_buf, sizeof(udp_buf), 0,
-                             (struct sockaddr *)&src_addr, &addr_len);
-            if (n > 0) {
+            pkt_type_t last = PKT_UNKNOWN;
+            /* Time limit as well: with packets ~10 ms apart each recvfrom()
+             * waits almost its full timeout, and 32 of them would keep the
+             * STUN sockets waiting for a third of a second. */
+            uint64_t burst_start_ms = ml_get_time_ms();
+            for (int i = 0; i < ML_WG_RX_BURST && (ml_get_time_ms() - burst_start_ms) < ML_WG_RX_BURST_MS; i++) {
+                struct sockaddr_in src_addr;
+                socklen_t addr_len = sizeof(src_addr);
+                int n = ml_recvfrom(ml->disco_sock4, udp_buf, sizeof(udp_buf),
+                                 last == PKT_WIREGUARD ? 0 : MSG_DONTWAIT,
+                                 (struct sockaddr *)&src_addr, &addr_len);
+                if (n <= 0) break;
                 /* PSRAM, not plain malloc(): with SPIRAM_MALLOC_ALWAYSINTERNAL
                  * a ~1.4 KB copy lands in internal RAM, and this socket also
                  * carries the WireGuard data plane. A download through an exit
@@ -165,7 +178,7 @@ void ml_net_io_task(void *arg) {
                     memcpy(pkt_data, udp_buf, n);
                     uint32_t src_ip = ntohl(src_addr.sin_addr.s_addr);
                     uint16_t src_port = ntohs(src_addr.sin_port);
-                    route_udp_packet(ml, pkt_data, n, src_ip, src_port);
+                    last = route_udp_packet(ml, pkt_data, n, src_ip, src_port);
                 }
             }
         }

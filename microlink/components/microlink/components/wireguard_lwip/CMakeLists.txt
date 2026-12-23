@@ -6,6 +6,7 @@ idf_component_register(
         "src/wireguard-platform-esp32.c"
         "src/crypto/refc/blake2s.c"
         "src/crypto/refc/chacha20.c"
+        "src/crypto/refc/chacha20_xtensa.S"
         "src/crypto/refc/chacha20poly1305.c"
         "src/crypto/refc/poly1305-donna.c"
         "src/crypto/refc/x25519.c"
