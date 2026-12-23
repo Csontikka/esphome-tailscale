@@ -4312,12 +4312,13 @@ void ml_coord_task(void *arg) {
             ml_stun_resolve_servers(ml);
             /* Reset retry state for fresh probe sequence */
             ml->stun_retry_count = 1;  /* First probe counts as attempt 1 */
-            /* An open NAT check starts over with the session: a new set of
-             * tries, and a reference mapping from this network. */
-            if (!ml->stun_nat_checked) {
-                ml->stun_nat_ref_ip = 0;
-                ml->stun_nat_tries = 0;
-            }
+            /* The NAT check starts over with the session: a new set of tries,
+             * and a reference mapping from this network. A finished one too:
+             * the reconnect may be on another uplink (Wi-Fi to cellular), and
+             * the old network's NAT type would be reported for it. */
+            ml->stun_nat_checked = false;
+            ml->stun_nat_ref_ip = 0;
+            ml->stun_nat_tries = 0;
             ml->stun_using_fallback = false;
             ml->stun_last_probe_ms = ml_get_time_ms();
             /* Send first probe to Tailscale STUN primary (IPv4) */
