@@ -531,6 +531,7 @@ typedef struct {
      * ml_derp_free_saved_session(). */
     mbedtls_ssl_session saved_session;
     bool have_saved_session;
+    char saved_session_name[64];    /* relay hostname the session was verified for */
 } ml_derp_conn_t;
 
 /* ============================================================================

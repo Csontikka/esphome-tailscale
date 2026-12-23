@@ -10,6 +10,11 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Changed
+
+- **The peer cache is written to flash only when a peer changed.** Every peer of every peer list received from the control plane rewrote the whole cache in flash, even when nothing in it was different: measured on an ESP32-S3 with 8 peers, one reconnect caused up to 48 flash writes. Now an unchanged peer only moves its place in the most-recently-used order in memory, and that order reaches the flash with the next real change (measured: 2 writes over three reconnects). Less flash wear and less work while a peer list is processed. Taken from the Csontikka/microlink fork (originally from upstream microlink).
+- **A saved relay TLS session is only offered to the relay it came from.** After a change of relay (another node of the region, or another region) the device offered the previous relay's session first, which that relay could only refuse. Taken from the Csontikka/microlink fork.
+
 ## [0.5.43] — 2026-12-23
 
 ### Fixed
