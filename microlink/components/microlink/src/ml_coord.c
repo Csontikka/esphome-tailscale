@@ -4316,6 +4316,13 @@ void ml_coord_task(void *arg) {
              * and a reference mapping from this network. A finished one too:
              * the reconnect may be on another uplink (Wi-Fi to cellular), and
              * the old network's NAT type would be reported for it. */
+            /* Replies still queued belong to the last session, maybe to the
+             * uplink the device has left: one of them must not become the
+             * reference of the new check. */
+            {
+                ml_rx_packet_t old_pkt;
+                while (xQueueReceive(ml->stun_rx_queue, &old_pkt, 0) == pdTRUE) free(old_pkt.data);
+            }
             ml->stun_nat_checked = false;
             ml->stun_nat_ref_ip = 0;
             ml->stun_nat_tries = 0;
