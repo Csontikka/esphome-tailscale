@@ -66,7 +66,6 @@ jobs:
             board: esp32-s3-devkitc-1
             framework:
               type: esp-idf
-              version: 5.5.6  # the package pulls the component from main; keep this until main supports ESP-IDF 6
           packages:
             tailscale:
               url: https://github.com/${{ github.repository }}

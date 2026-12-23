@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.42] — 2026-12-23
+
 ### Added
 
 - **ESP-IDF 6 support** ([#96](https://github.com/Csontikka/esphome-tailscale/issues/96)). ESPHome 2026.12 builds with ESP-IDF 6.1.1 by default; the `version: 5.5.6` pin is no longer needed, and the config check no longer refuses ESP-IDF 6. Tested on an ESP32-S3 with PSRAM and an ESP32-C3 without, on ESP-IDF 5.5.6 and 6.1.1, against Tailscale and Headscale (Headscale on the S3 only). A device updated from an ESP-IDF 5 build keeps its keys and its tailnet address. What changed underneath: cJSON comes from the component registry on ESP-IDF 6; the WireGuard device is no longer kept in `netif->state`, which ESP-IDF 6.1 misreads on interfaces it did not create ([espressif/esp-idf#19263](https://github.com/espressif/esp-idf/issues/19263)); the control task has 2 KB more stack on ESP-IDF 6. The component side (config check, telemetry hash, examples, README, CI) was contributed by @aviadra ([#103](https://github.com/Csontikka/esphome-tailscale/pull/103)); the library side is taken from the Csontikka/microlink fork.
