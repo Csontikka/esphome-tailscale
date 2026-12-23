@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.46] — 2026-12-23
+
 ### Fixed
 
 - **A symmetric NAT is no longer reported as a cone NAT when a STUN reply is lost or the first STUN server is unreachable.** The NAT type sent to the control plane comes from comparing the port two different STUN servers see. The device took the second reply it received for the second server's, whichever server it came from: when the one probe to the second server (or its reply) was lost, the comparison was made between two replies of the same server and always said "cone NAT". The same happened when the first server did not answer and both replies came from the fallback. Replies are now matched to their server by source address, and the second server is asked again (up to 5 times, with the periodic STUN probe, and again after each reconnect to the control plane) until it answers; until then no NAT type is reported instead of a wrong one. Only the NAT type reported to the control plane is affected.
