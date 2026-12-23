@@ -70,6 +70,7 @@ typedef struct __attribute__((packed)) {
 static nvs_handle_t s_nvs = 0;
 static bool s_initialized = false;
 static peer_nvs_table_t *s_table = NULL;  /* PSRAM-allocated working copy */
+static bool s_flush_failed = false;       /* the last write did not reach the flash: write again at the next save */
 
 static void load_table(void) {
     if (!s_table) {
@@ -232,8 +233,15 @@ esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
     }
 
     if (slot >= 0) {
-        /* Update existing entry */
+        /* Update existing entry. This runs for every peer of every netmap:
+         * when nothing that is stored changed, only the LRU stamp moves, in
+         * RAM, and the flash is left alone (it used to be a blob rewrite per
+         * peer per netmap). The stamp reaches the flash with the next real
+         * change, or with the next save after a write that failed. */
+        peer_nvs_entry_t prev = s_table->entries[slot];
+        prev.lru_counter = entry.lru_counter;
         s_table->entries[slot] = entry;
+        if (!s_flush_failed && memcmp(&prev, &entry, sizeof(entry)) == 0) return ESP_OK;
     } else if (s_table->count < ML_NVS_MAX_PEERS) {
         /* Append new entry */
         slot = s_table->count;
@@ -259,6 +267,7 @@ esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
     }
 
     esp_err_t err = flush_table();
+    s_flush_failed = (err != ESP_OK);
     if (err == ESP_OK) {
         ESP_LOGD(TAG, "Saved peer %s (slot=%d/%d)",
                  entry.hostname_short, slot, s_table->count);

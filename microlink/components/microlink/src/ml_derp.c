@@ -800,6 +800,7 @@ void ml_derp_free_saved_session(microlink_t *ml) {
         mbedtls_ssl_session_free(&ml->derp.saved_session);
         ml->derp.have_saved_session = false;
     }
+    ml->derp.saved_session_name[0] = '\0';
 }
 
 esp_err_t ml_derp_connect(microlink_t *ml) {
@@ -968,11 +969,11 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
                          ml_derp_bio_send, NULL, ml_derp_bio_recv_timeout);
 
     /* Resume the TLS session saved by the previous successful connect, if
-     * any: a resumed handshake skips the key exchange and the certificate
+     * it was made to the same relay hostname: a resumed handshake skips the key exchange and the certificate
      * chain, which is most of the time a DERP reconnect spends (cplewes/
      * microlink fork). Best effort: on any failure it is a full handshake. */
     bool resume_tried = false;
-    if (ml->derp.have_saved_session) {
+    if (ml->derp.have_saved_session && strcmp(ml->derp.saved_session_name, derp_host) == 0) {
         int sret = mbedtls_ssl_set_session(&ml->derp.ssl, &ml->derp.saved_session);
         if (sret == 0) {
             resume_tried = true;
@@ -1019,6 +1020,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     mbedtls_ssl_session_init(&ml->derp.saved_session);
     if (mbedtls_ssl_get_session(&ml->derp.ssl, &ml->derp.saved_session) == 0) {
         ml->derp.have_saved_session = true;
+        strlcpy(ml->derp.saved_session_name, derp_host, sizeof(ml->derp.saved_session_name));
     } else {
         mbedtls_ssl_session_free(&ml->derp.saved_session);
     }
