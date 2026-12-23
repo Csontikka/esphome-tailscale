@@ -10,6 +10,10 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Fixed
+
+- **The NAT type is checked again after each reconnect to the control plane.** Once the check had finished, its result was kept until the VPN was restarted. A device that moved to another uplink (Wi-Fi to cellular, for example) went on reporting the NAT type of the network it had left. Until the new check finishes, no NAT type is reported. Only the NAT type reported to the control plane is affected.
+
 ## [0.5.46] — 2026-12-23
 
 ### Fixed
