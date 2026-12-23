@@ -29,7 +29,11 @@ static std::atomic<bool> s_vpn_stopping{false};
 static std::atomic<microlink_t *> s_active_ml{nullptr};
 static std::atomic<bool> s_stop_in_progress{false};
 static uint32_t s_stop_start_ms{0};
-static constexpr uint32_t STOP_TIMEOUT_MS = 30000;
+// Longer than microlink_stop_task can take: microlink_stop() waits up to 15 s
+// for the tasks, then 5 s settle, then microlink_destroy() stops again (15 s).
+// Clearing the flag earlier starts a new instance while the old one is still
+// being torn down.
+static constexpr uint32_t STOP_TIMEOUT_MS = 45000;
 // Reconnect ladder: rebind -> full restart -> reboot. A rebind re-registers and
 // fetches the tailnet map again; a full restart also has to stop the old
 // instance first, and a reboot is the last resort, so it gets the most time.
