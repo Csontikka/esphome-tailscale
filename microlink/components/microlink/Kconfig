@@ -61,6 +61,18 @@ menu "MicroLink V2 Configuration"
             first use. 0 turns parking off: such a peer then waits for the
             next full netmap.
 
+    config ML_PEER_ALLOWED_IPS
+        int "Allowed IP ranges per WireGuard peer"
+        default 10 if SPIRAM
+        default 2
+        range 2 16
+        help
+            The peer's own address, 0.0.0.0/0 when it is the exit node, and
+            one entry per subnet route it advertises (at most 8 are read from
+            the netmap). A route beyond this limit is not reachable through
+            the peer; a log line names it. Each entry takes about 44 bytes for
+            every slot of the peer table.
+
     config ML_DEFERRED_ADD_MAX
         int "New peers held back to the end of a netmap list"
         default 32 if SPIRAM

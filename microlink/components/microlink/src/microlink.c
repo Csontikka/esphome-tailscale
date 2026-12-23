@@ -173,6 +173,84 @@ esp_err_t microlink_factory_reset(void) {
 }
 
 /* ============================================================================
+ * Handshake timestamps
+ *
+ * A peer drops a handshake initiation whose TAI64N timestamp is not later than
+ * the latest one it has seen from our key. So ours must never go back, also not
+ * over a restart and without a clock. NVS ("wg_tai_base") holds a time that none
+ * of them has reached: a boot starts from there, or from the real time if that is
+ * known and later, and ml_tai64n_keep_ahead() moves the stored time on before
+ * the timestamps get to it.
+ * ========================================================================== */
+
+#define TAI_AHEAD_FIRST_S   300             /* stored at a boot; short, for a device that wakes up every few minutes */
+#define TAI_AHEAD_S         3600            /* and then: one NVS write per hour */
+#define TAI_MARGIN_S        60
+#define TAI_UPGRADE_S       (30 * 86400)
+
+static uint64_t s_tai_limit;                /* the stored time; 0 = not set up in this boot */
+
+static void tai64n_store_limit(uint64_t limit) {
+    static bool s_failed;                   /* one warning per run of failures: the caller retries every few seconds */
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, "wg_tai_base", &limit, sizeof(limit));
+        if (err == ESP_OK) err = nvs_set_u8(h, "wg_tai_ver", 1);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err == ESP_OK) {
+        s_tai_limit = limit;
+        s_failed = false;
+    } else if (!s_failed) {
+        s_failed = true;
+        ESP_LOGW(TAG, "Cannot store the handshake timestamp limit (%s): after a restart peers may"
+                 " ignore the device for a while", esp_err_to_name(err));
+    }
+}
+
+static void tai64n_init(void) {
+    if (s_tai_limit != 0) {
+        /* The instance was restarted, not the device: they just go on */
+        ESP_LOGI(TAG, "Handshake timestamps go on at %llu (stored: %llu)",
+                 (unsigned long long)wireguard_tai64n_seconds(), (unsigned long long)s_tai_limit);
+        ml_tai64n_keep_ahead();             /* nobody did while it was stopped */
+        return;
+    }
+
+    uint64_t start = 0;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        size_t sz = sizeof(start);
+        uint8_t version = 0;
+        if (nvs_get_blob(h, "wg_tai_base", &start, &sz) != ESP_OK) {
+            start = 0;
+        } else if (nvs_get_u8(h, "wg_tai_ver", &version) != ESP_OK) {
+            /* Written by a version that stored where a run began and not how
+             * far it got: a peer that saw us late in that run would ignore us
+             * until this one has lasted as long. Leave room for a long run. */
+            start += TAI_UPGRADE_S;
+        }
+        nvs_close(h);
+    }
+    time_t wallclock = 0;
+    time(&wallclock);
+    if (wallclock > 1700000000 && (uint64_t)wallclock > start) start = (uint64_t)wallclock;
+
+    wireguard_set_tai64n_base_seconds(start - (uint64_t)esp_timer_get_time() / 1000000ULL);
+    s_tai_limit = start + 1;                /* in case it cannot be stored now: ml_tai64n_keep_ahead() tries again */
+    tai64n_store_limit(start + TAI_AHEAD_FIRST_S);
+    ESP_LOGI(TAG, "Handshake timestamps start at %llu (clock: %lld)",
+             (unsigned long long)start, (long long)wallclock);
+}
+
+void ml_tai64n_keep_ahead(void) {
+    uint64_t now = wireguard_tai64n_seconds();
+    if (now + TAI_MARGIN_S >= s_tai_limit) tai64n_store_limit(now + TAI_AHEAD_S);
+}
+
+/* ============================================================================
  * Public API
  * ========================================================================== */
 
@@ -251,42 +329,7 @@ microlink_t *microlink_init(const microlink_config_t *config) {
         return NULL;
     }
 
-    /* Initialize the TAI64N timestamp base used by wireguard-lwip handshake
-     * inits. Peers reject any init timestamp <= the one we sent in our
-     * previous boot (replay-attack guard in the WireGuard spec). We persist
-     * a per-boot counter in NVS so this boot's base + uptime is always
-     * strictly greater than the previous boot's max-emitted timestamp.
-     * If real wall-clock has synced (SNTP), prefer that. */
-    {
-        uint64_t base_seconds = 0;
-        time_t wallclock = 0;
-        time(&wallclock);
-        nvs_handle_t h;
-        if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
-            uint64_t prev = 0;
-            size_t sz = sizeof(prev);
-            nvs_get_blob(h, "wg_tai_base", &prev, &sz);
-            if (wallclock > 1700000000) {
-                /* Synced: real time, but never below what an earlier boot may have emitted. */
-                base_seconds = (uint64_t)wallclock > prev ? (uint64_t)wallclock : prev + 1;
-            } else {
-                base_seconds = prev + 86400ULL; /* +1 day per boot */
-            }
-            /* Persist on synced boots too. An unsynced boot after a synced one used to start from
-             * a counter far below the real-time stamps the peers had already seen, and every
-             * handshake we initiated was dropped as a replay until SNTP caught up. */
-            if (base_seconds > prev) {
-                nvs_set_blob(h, "wg_tai_base", &base_seconds, sizeof(base_seconds));
-                nvs_commit(h);
-            }
-            nvs_close(h);
-        } else if (wallclock > 1700000000) {
-            base_seconds = (uint64_t)wallclock;
-        }
-        wireguard_set_tai64n_base_seconds(base_seconds);
-        ESP_LOGI(TAG, "TAI64N base seconds set to %llu (wallclock=%lld)",
-                 (unsigned long long)base_seconds, (long long)wallclock);
-    }
+    tai64n_init();
 
     /* Initialize peer NVS cache */
     ml_peer_nvs_init();

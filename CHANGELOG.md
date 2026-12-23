@@ -14,6 +14,18 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 - **ESP-IDF 6 support** ([#96](https://github.com/Csontikka/esphome-tailscale/issues/96)). ESPHome 2026.12 builds with ESP-IDF 6.1.1 by default; the `version: 5.5.6` pin is no longer needed. On ESP-IDF 6 the Noise encryption and hashing use the PSA Crypto API (mbedTLS 4), cJSON comes from the component registry, and the WireGuard device is kept in lwIP netif client data, because ESP-IDF 6.1 misreads `netif->state` of interfaces it did not create ([espressif/esp-idf#19263](https://github.com/espressif/esp-idf/issues/19263)). ESP-IDF 5 builds keep the previous code paths. Tested on an ESP32-S3 with PSRAM.
 
+## [0.5.41] — 2026-12-22
+
+### Changed
+
+- **WireGuard allowed ranges are replaced as a whole.** A peer's list of allowed ranges is now set in one step on the network thread, so a range the peer no longer advertises goes away while running instead of staying until the next restart. The number of ranges per peer stays 2 (the peer's address and one more): this component does not route traffic to a peer's subnets. Taken from the Csontikka/microlink fork.
+- **Peer list log lines say more.** The summary line of a full peer list counts only the peers that were newly left waiting for a free slot, and a list closed without its end marker says whether it went quiet or was still receiving entries. Taken from the Csontikka/microlink fork.
+
+### Fixed
+
+- **The peer cache keeps its most-recently-used order on a long-running device.** Its 16-bit use counter is renumbered halfway instead of being left to wrap, so the order no longer depends on a comparison across the wrap. Taken from the Csontikka/microlink fork.
+- **Peers no longer ignore the device after a restart.** WireGuard peers drop a handshake whose timestamp is not newer than the last one they saw from the device. The device stored the time its previous run had *started* from, not how far it got. A restart could therefore begin with timestamps the peers had already seen: when the device's handshake clock was ahead of real time (after any boot without a clock, for example after a power cut), or after a run longer than a day on a device that has no clock at start. Peers with a recent session then ignored its handshakes, session renewals included, for up to as long as the previous run had lasted. The stored time is now kept ahead of the timestamps in use (one more flash write per hour, and a warning in the log if it cannot be written). On the first boot after the update the handshake clock jumps 30 days ahead once; this is harmless. Contributed by @aviadra ([#104](https://github.com/Csontikka/esphome-tailscale/pull/104)).
+
 ## [0.5.40] — 2026-12-22
 
 ### Fixed

@@ -1313,15 +1313,31 @@ err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip
 	return result;
 }
 
-err_t wireguardif_add_allowed_ip(struct netif *netif, u8_t peer_index,
-                                  const ip_addr_t *ip, const ip_addr_t *mask) {
+int wireguardif_set_allowed_ips(struct netif *netif, u8_t peer_index,
+                                const struct wireguardif_range *list, int count,
+                                bool *changed) {
 	struct wireguard_peer *peer;
-	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
-	if (result == ERR_OK) {
-		if (!ip || !mask) return ERR_ARG;
-		result = peer_add_ip(peer, *ip, *mask) ? ERR_OK : ERR_MEM;
+	*changed = false;
+	if (!list || wireguardif_lookup_peer(netif, peer_index, &peer) != ERR_OK) return -1;
+	int n = 0;
+	for (int i = 0; i < count && n < WIREGUARD_MAX_SRC_IPS; i++, n++) {
+		struct wireguard_allowed_ip *a = &peer->allowed_source_ips[n];
+		// An unchanged entry is left alone: a packet being received on another
+		// task may be reading it.
+		if (a->valid && ip_addr_cmp(&a->ip, &list[i].ip) && ip_addr_cmp(&a->mask, &list[i].mask)) continue;
+		*changed = true;
+		a->valid = false;
+		__sync_synchronize();
+		a->ip = list[i].ip;
+		a->mask = list[i].mask;
+		__sync_synchronize();
+		a->valid = true;
 	}
-	return result;
+	for (int x = n; x < WIREGUARD_MAX_SRC_IPS; x++) {
+		if (peer->allowed_source_ips[x].valid) *changed = true;
+		peer->allowed_source_ips[x].valid = false;
+	}
+	return n;
 }
 
 err_t wireguardif_set_upstream_netif(struct netif *wg_netif,

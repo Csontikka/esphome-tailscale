@@ -120,11 +120,15 @@ err_t wireguardif_remove_peer(struct netif *netif, u8_t peer_index);
 // Update the "connect" IP of the given peer
 err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, u16_t port);
 
-// Add an additional allowed IP/mask to an existing peer (e.g. 0.0.0.0/0 for
-// exit-node routing). The peer's primary allowed_ip set via wireguardif_add_peer
-// remains intact; this just adds another entry to allowed_source_ips[].
-err_t wireguardif_add_allowed_ip(struct netif *netif, u8_t peer_index,
-                                  const ip_addr_t *ip, const ip_addr_t *mask);
+// Replace the peer's whole list of allowed IP ranges: ranges that are not in the
+// list are dropped. Returns the number stored, at most WIREGUARD_MAX_SRC_IPS, in
+// list order; -1 for an unknown peer. *changed says whether the list differs from
+// the one before. Call on the TCPIP thread, which reads the
+// list for every packet it sends.
+struct wireguardif_range { ip_addr_t ip; ip_addr_t mask; };
+int wireguardif_set_allowed_ips(struct netif *netif, u8_t peer_index,
+                                const struct wireguardif_range *list, int count,
+                                bool *changed);
 
 // Pin the WG UDP socket to a specific upstream netif (typically the STA).
 // Without this, when netif_default is flipped to the WG netif (for exit-node

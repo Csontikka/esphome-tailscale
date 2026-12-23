@@ -831,6 +831,9 @@ void ml_derp_disconnect(microlink_t *ml);
  * vTaskDelete(NULL): after it returns the task must not touch ml again,
  * because microlink_stop() may already be tearing the instance down. */
 void ml_task_exiting(microlink_t *ml);
+/* Keep the time stored in NVS ahead of our handshake timestamps. Called every
+ * few seconds while the instance runs. */
+void ml_tai64n_keep_ahead(void);
 /* Generate a new WireGuard (node) keypair and persist it; the control plane
  * said the old one expired. */
 void ml_rotate_node_key(microlink_t *ml);

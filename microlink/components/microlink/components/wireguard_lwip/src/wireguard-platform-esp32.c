@@ -4,6 +4,7 @@
  */
 
 #include "wireguard-platform.h"
+#include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "lwip/sys.h"
@@ -26,12 +27,15 @@ uint32_t wireguard_sys_now() {
  *
  * The base offset is supplied by the higher layer (microlink) via
  * wireguard_set_tai64n_base_seconds() because that layer already owns
- * NVS access and can decide whether to use SNTP wall clock or a
- * persisted per-boot counter. */
+ * NVS access. */
 static uint64_t s_tai_base_seconds = 0;
 
 void wireguard_set_tai64n_base_seconds(uint64_t base_seconds) {
     s_tai_base_seconds = base_seconds;
+}
+
+uint64_t wireguard_tai64n_seconds(void) {
+    return s_tai_base_seconds + (uint64_t)esp_timer_get_time() / 1000000ULL;
 }
 
 void wireguard_tai64n_now(uint8_t *output) {
@@ -40,9 +44,9 @@ void wireguard_tai64n_now(uint8_t *output) {
     uint32_t nanoseconds = (now_us % 1000000ULL) * 1000;
     static uint64_t last_log = 0;
     if (seconds - last_log > 10) {
-        printf("[TAI64N] base=%llu now=%llu\n",
-               (unsigned long long)s_tai_base_seconds,
-               (unsigned long long)seconds);
+        ESP_LOGI("wg", "[TAI64N] base=%llu now=%llu",
+                 (unsigned long long)s_tai_base_seconds,
+                 (unsigned long long)seconds);
         last_log = seconds;
     }
 
