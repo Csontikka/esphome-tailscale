@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.47] — 2026-12-23
+
 ### Fixed
 
 - **A restart of the VPN no longer starts the new instance while the old one is still being torn down.** The wait for the old instance was limited to 30 s, but stopping it can take about 35 s when a task is slow to exit (up to 15 s to stop, 5 s to settle, up to 15 s more in the final cleanup). After 30 s the component went ahead, so for a few seconds two instances could run at the same time. The limit is now 45 s.
