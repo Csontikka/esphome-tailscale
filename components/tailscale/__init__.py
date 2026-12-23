@@ -195,6 +195,11 @@ async def to_code(config):
     add_idf_sdkconfig_option("CONFIG_LWIP_MAX_SOCKETS", 24)
     add_idf_sdkconfig_option("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE", True)
     add_idf_sdkconfig_option("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL", True)
+    # DERP reconnects resume the previous TLS session (no key exchange, no
+    # certificate check: ~50 ms instead of seconds). Tailscale relays resume by
+    # session ticket only, and newer ESPHome versions switch the client side
+    # of that off by default.
+    add_idf_sdkconfig_option("CONFIG_MBEDTLS_CLIENT_SSL_SESSION_TICKETS", True)
     add_idf_sdkconfig_option("CONFIG_MBEDTLS_CHACHAPOLY_C", True)
     add_idf_sdkconfig_option("CONFIG_MBEDTLS_CHACHA20_C", True)
     if not _idf_at_least_6():

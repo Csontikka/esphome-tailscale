@@ -10,6 +10,10 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Fixed
+
+- **Reconnecting to the DERP relay is fast again with current ESPHome versions.** Since v0.5.20 a reconnect resumes the previous TLS session instead of doing a full handshake. Tailscale's relays resume by session ticket only, and newer ESPHome versions build without the client side of that unless a component asks for it, so every reconnect silently went back to a full handshake with certificate check (measured with ESPHome 2026.12.2, on ESP-IDF 5.5.6 and 6.1.1 alike). The component now switches session tickets on itself. Measured TLS handshake on a reconnect: 3.3 to 3.9 s before, 36 to 62 ms after, on an ESP32-S3 and an ESP32-C3.
+
 ## [0.5.42] — 2026-12-23
 
 ### Added
