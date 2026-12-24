@@ -748,6 +748,10 @@ struct microlink_s {
                               * no PSRAM (#48): grown on demand, freed when empty */
     size_t   lp_acc_len;
     size_t   lp_acc_cap;     /* allocated size */
+    /* No PSRAM: the buffer for the first tailnet map, taken at init while the
+     * heap is at its emptiest (see ml_coord_reserve_map_buffer). */
+    uint8_t *map_reserve;
+    size_t   map_reserve_cap;
     size_t   lp_skip;        /* #48, no PSRAM: bytes of a too-large message still to discard */
 
     /* Key expiry (parsed from MapResponse self-node) */
@@ -847,6 +851,8 @@ esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
 
 /* ml_coord.c */
 void ml_coord_task(void *arg);
+/* No PSRAM: take the buffer for the first tailnet map now, sized from the last map received. */
+void ml_coord_reserve_map_buffer(microlink_t *ml);
 /* Pin a freshly-created BSD socket (control-plane or DERP) to ml->upstream_netif
  * via SO_BINDTODEVICE so the ESP's own self-origin traffic always egresses the
  * physical uplink, never the exit-node WG tunnel. No-op when no upstream is
