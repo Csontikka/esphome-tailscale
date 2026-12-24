@@ -104,13 +104,16 @@ static void wg_netif_take_down_cb(void *ctx)
 /* Same TCPIP-context rule applies to udp_new() and any UDP-PCB field writes.
  * Allocate the WG output PCB (and stamp its local_port + tos) on the lwIP
  * thread so the asserts in udp.c don't fire on ESP-IDF v5.5+. */
+static uint16_t s_wg_local_port = 51820;   /* source port of WG output = port of the DISCO socket */
 static void wg_udp_pcb_create_cb(void *ctx)
 {
     struct udp_pcb **out = (struct udp_pcb **)ctx;
-    struct udp_pcb *pcb = udp_new();
+    /* Kept across VPN restarts: only the source port is set again then (it
+     * changes when the bind had to fall back to an ephemeral port). */
+    struct udp_pcb *pcb = *out ? *out : udp_new();
     if (pcb) {
         /* Source port matches the DISCO socket; tos=0xB8 = DSCP 46 (EF) */
-        pcb->local_port = 51820;
+        pcb->local_port = s_wg_local_port;
         pcb->tos = 0xB8;
     }
     *out = pcb;
@@ -473,7 +476,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     /* Prepare init data */
     struct wireguardif_init_data wg_init = {0};
     wg_init.private_key = privkey_b64;
-    wg_init.listen_port = 51820;
+    wg_init.listen_port = ml->disco_local_port ? ml->disco_local_port : 51820;
     wg_init.bind_netif = NULL;
 
     /* Disable internal socket binding (we use magicsock mode) */
@@ -518,15 +521,14 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     wg_tcpip_sync(wg_netif_bring_up_cb, netif);
 
     /* Create raw UDP PCB for WG output (avoids BSD sendto deadlock on TCPIP
-     * thread).  Bind to port 51820 to match the DISCO socket source port.
+     * thread).  Its source port is that of the DISCO socket.
      * The existing BSD disco_sock4 is only used from the wg_mgr task for
      * DISCO/STUN; this raw PCB is used from the TCPIP thread for WG output. */
-    if (!s_wg_output_pcb) {
-        /* Allocate + configure on tcpip_thread (see wg_udp_pcb_create_cb above).
-         * Avoiding udp_bind keeps WG responses on the DISCO BSD socket;
-         * udp_sendto only needs local_port set on the PCB. */
-        wg_tcpip_sync(wg_udp_pcb_create_cb, &s_wg_output_pcb);
-    }
+    s_wg_local_port = ml->disco_local_port ? ml->disco_local_port : 51820;
+    /* Allocate (first start) + configure on tcpip_thread (see
+     * wg_udp_pcb_create_cb above). Avoiding udp_bind keeps WG responses on the
+     * DISCO BSD socket; udp_sendto only needs local_port set on the PCB. */
+    wg_tcpip_sync(wg_udp_pcb_create_cb, &s_wg_output_pcb);
 
     /* Register output callbacks for magicsock mode */
     wireguardif_set_derp_output(netif, wg_derp_output_cb, ml);
