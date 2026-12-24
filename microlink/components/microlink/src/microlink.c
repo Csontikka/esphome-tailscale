@@ -473,7 +473,7 @@ esp_err_t microlink_start(microlink_t *ml) {
 
 bsd_socket_fallback:
 #endif
-    /* Create DISCO/magicsock UDP socket (port 51820 = WireGuard standard)
+    /* Create DISCO/magicsock UDP socket (config.wg_port, 51820 by default)
      * This is the single socket for ALL direct UDP traffic: DISCO pings/pongs,
      * CallMeMaybe probes, and WireGuard encrypted data.
      * Matches v1 microlink_disco_init() and tailscale's pconn4. */
@@ -481,13 +481,16 @@ bsd_socket_fallback:
     if (ml->disco_sock4 >= 0) {
         struct sockaddr_in bind_addr = {
             .sin_family = AF_INET,
-            .sin_port = htons(51820),
+            .sin_port = htons(ml->config.wg_port ? ml->config.wg_port : 51820),
             .sin_addr.s_addr = INADDR_ANY,
         };
         if (ml_bind(ml->disco_sock4, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
-            ESP_LOGW(TAG, "Failed to bind port 51820 (errno=%d), trying ephemeral", errno);
+            ESP_LOGW(TAG, "Failed to bind port %u (errno=%d), trying ephemeral",
+                     (unsigned)ntohs(bind_addr.sin_port), errno);
             bind_addr.sin_port = 0;
-            ml_bind(ml->disco_sock4, (struct sockaddr *)&bind_addr, sizeof(bind_addr));
+            if (ml_bind(ml->disco_sock4, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+                ESP_LOGE(TAG, "Failed to bind the DISCO/WireGuard UDP socket (errno=%d)", errno);
+            }
         }
 
         /* Mark packets as DSCP 46 (Expedited Forwarding) → WMM AC_VO.
@@ -507,11 +510,18 @@ bsd_socket_fallback:
         }
 
         /* Record the actual bound port (getsockname not wrapped — AT sockets use stored port) */
-        struct sockaddr_in local_addr;
+        struct sockaddr_in local_addr = {0};
         socklen_t addr_len = sizeof(local_addr);
-        getsockname(ml->disco_sock4, (struct sockaddr *)&local_addr, &addr_len);
+        if (getsockname(ml->disco_sock4, (struct sockaddr *)&local_addr, &addr_len) < 0) {
+            local_addr.sin_port = 0;
+        }
         ml->disco_local_port = ntohs(local_addr.sin_port);
-        ESP_LOGI(TAG, "DISCO/magicsock UDP socket bound to port %d", ml->disco_local_port);
+        if (ml->disco_local_port != ntohs(bind_addr.sin_port) || ml->disco_local_port == 0) {
+            ESP_LOGW(TAG, "DISCO/magicsock UDP socket is on port %d, not on the configured one",
+                     ml->disco_local_port);
+        } else {
+            ESP_LOGI(TAG, "DISCO/magicsock UDP socket bound to port %d", ml->disco_local_port);
+        }
     } else {
         ESP_LOGE(TAG, "Failed to create DISCO socket: errno=%d", errno);
     }

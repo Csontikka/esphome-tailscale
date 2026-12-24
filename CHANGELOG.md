@@ -10,6 +10,18 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Fixed
+
+- **Several devices behind one router no longer get in each other's way.** Every device used the same local UDP port (51820). A router keeps that port for the first device only and gives the others a different external port for every destination. Those devices then reported a symmetric NAT ("direct connections unlikely"), and the address they learned and advertised for direct connections was the one of the first device, so packets meant for them arrived there (`DISCO decrypt failed` in its log). Each device now uses a port derived from its MAC address (49152–65535, the same after every boot), so two devices have the same one only by rare chance (about 1 in 300 with ten devices; set `wireguard_port` on one of them then). With two boards behind one NAT the second one reported a symmetric NAT on every reconnect before, and a cone NAT with the change.
+
+### Added
+
+- `wireguard_port`: sets the local UDP port yourself (1024–65535), for firewalls that need a known port. `wireguard_port: 51820` gives the old behaviour.
+
+### Changed
+
+- The local UDP port is no longer 51820 (see above). If a firewall rule or a port forward on your router names that port, set `wireguard_port: 51820` or update the rule. The port in use is in the boot log (`WireGuard Port`).
+
 ## [0.5.49] — 2026-12-24
 
 ### Fixed

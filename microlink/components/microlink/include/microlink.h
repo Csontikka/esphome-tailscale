@@ -34,6 +34,12 @@ typedef struct {
     bool enable_stun;           /* Enable STUN endpoint discovery */
     bool enable_disco;          /* Enable DISCO NAT traversal */
     uint8_t max_peers;          /* Max simultaneous peers (default: 16) */
+    uint16_t wg_port;           /* Local UDP port of the WireGuard/DISCO socket (0 = 51820;
+                                 * not used in zero-copy mode, which takes an ephemeral one).
+                                 * Devices behind the same NAT need different ports:
+                                 * with the same one the router maps all but the first
+                                 * to another external port per destination, and the
+                                 * endpoint learned from STUN is that of another device. */
     int8_t wifi_tx_power_dbm;   /* WiFi TX power in dBm (0 = default 19.5) */
 
     /* Priority peer: guaranteed a WG slot even when peer table is full.

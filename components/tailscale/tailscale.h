@@ -48,6 +48,7 @@ class TailscaleComponent : public Component {
   void set_netcheck_override_threshold(uint32_t ms) { this->netcheck_override_threshold_ms_ = ms; }
   void set_derp_tls_verify(bool enabled) { this->derp_tls_verify_ = enabled; }
   void set_derp_region(uint16_t region) { this->derp_region_ = region; }
+  void set_wireguard_port(uint16_t port) { this->wireguard_port_ = port; }
 #ifdef USE_SWITCH
   void set_debug_log_switch(switch_::Switch *sw) { this->debug_log_switch_ = sw; }
 #endif
@@ -143,6 +144,7 @@ class TailscaleComponent : public Component {
 
   void publish_state_();
   void start_microlink_();
+  uint16_t local_port_() const;
   /// Detach the running instance (callbacks off, cached state back to idle)
   /// and stop + destroy it in a background task.
   void detach_and_stop_instance_();
@@ -168,6 +170,7 @@ class TailscaleComponent : public Component {
   uint32_t netcheck_override_threshold_ms_{10};
   bool derp_tls_verify_{true};
   uint16_t derp_region_{0};  // home DERP region set in YAML; 0 = built-in default
+  uint16_t wireguard_port_{0};  // local UDP port set in YAML; 0 = derived from the MAC address
 
   // Runtime
   microlink_t *ml_{nullptr};

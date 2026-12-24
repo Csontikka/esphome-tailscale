@@ -2,6 +2,7 @@
 #include "telemetry.h"
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
+#include "esphome/core/helpers.h"
 #include "esphome/components/network/util.h"
 #ifdef USE_API
 #include "esphome/components/api/api_server.h"
@@ -260,6 +261,7 @@ void TailscaleComponent::start_microlink_() {
   config.netcheck_override_threshold_ms = this->netcheck_override_threshold_ms_;
   config.derp_tls_verify = this->derp_tls_verify_;
   config.preferred_derp_region = this->derp_region_;
+  config.wg_port = this->local_port_();
   // Hostinfo.IPNVersion: tailscale parses this as version.Long() ("x.y.z-t<hash>-g<hash>");
   // a value missing the hash suffix is silently not displayed, so accept a bare "1.98.9"
   // and append synthetic hashes. Empty => field omitted entirely (the default).
@@ -546,6 +548,25 @@ void TailscaleComponent::loop() {
   }
 }
 
+// Local UDP port of the WireGuard/DISCO socket. A fixed port for every device
+// (it was 51820) collides behind one NAT: the router keeps the port for the
+// first device only and maps the others to a different external port per
+// destination. Those then look like they are behind a symmetric NAT, and the
+// endpoint they learn from STUN belongs to the first device. A port derived
+// from the MAC address is different per device and the same after every boot.
+uint16_t TailscaleComponent::local_port_() const {
+  if (this->wireguard_port_ != 0)
+    return this->wireguard_port_;
+  uint8_t mac[6];
+  get_mac_address_raw(mac);
+  uint32_t h = 2166136261u;  // FNV-1a
+  for (uint8_t b : mac) {
+    h ^= b;
+    h *= 16777619u;
+  }
+  return static_cast<uint16_t>(49152u + (h % 16384u));  // dynamic port range
+}
+
 void TailscaleComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "Tailscale:");
   ESP_LOGCONFIG(TAG, "  Hostname: %s", this->hostname_.empty() ? "(auto)" : this->hostname_.c_str());
@@ -560,6 +581,8 @@ void TailscaleComponent::dump_config() {
   if (this->derp_region_ != 0) {
     ESP_LOGCONFIG(TAG, "  Home DERP Region: %u (set in YAML)", (unsigned) this->derp_region_);
   }
+  ESP_LOGCONFIG(TAG, "  WireGuard Port: %u (%s)", (unsigned) this->local_port_(),
+                this->wireguard_port_ != 0 ? "set in YAML" : "from the MAC address");
   ESP_LOGCONFIG(TAG, "  DERP TLS Verify: %s", this->derp_tls_verify_ ? "on" : "off (private CA)");
   ESP_LOGCONFIG(TAG, "  Debug Log: switch-controlled (NVS-persisted)");
 }
