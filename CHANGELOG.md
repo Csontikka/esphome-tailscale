@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.48] — 2026-12-24
+
 ### Fixed
 
 - **Boards without PSRAM no longer reboot after some VPN restarts.** After a restart of the VPN (a reconnect that needs the tailnet map again, the VPN switch, a replaced node key) the free memory was split into pieces: the first tailnet map of the new instance needs one block as large as the map (33 KB with 16 peers), and the largest free block could be half of that. The map could not be received, and after 90 seconds the component rebooted the device as its last resort. On an ESP32-C3 with 16 peers this happened in 3 of 18 restarts. The new instance now takes the buffer for the map first, before anything else is allocated, and the registration uses the same buffer: 40 restarts in a row, no reboot. Boards with PSRAM are not affected and work as before.
