@@ -30,6 +30,13 @@ static std::atomic<bool> s_vpn_stopping{false};
 static std::atomic<microlink_t *> s_active_ml{nullptr};
 static std::atomic<bool> s_stop_in_progress{false};
 static uint32_t s_stop_start_ms{0};
+// The stop task that is running, and the one that has finished and waits to be
+// deleted. A task that deletes itself keeps its stack until the idle task gets
+// to run, which can be after the next instance has started: without PSRAM those
+// 4 KB then sit in the middle of the free memory the tailnet map needs in one
+// piece. loop() deletes the finished task instead, which frees the stack at once.
+static TaskHandle_t s_stop_task{nullptr};
+static std::atomic<TaskHandle_t> s_stop_finished{nullptr};
 // Longer than microlink_stop_task can take: microlink_stop() waits up to 15 s
 // for the tasks, then 5 s settle, then microlink_destroy() stops again (15 s).
 // Clearing the flag earlier starts a new instance while the old one is still
@@ -48,9 +55,38 @@ static void microlink_stop_task(void *arg) {
   microlink_stop(ml);
   vTaskDelay(pdMS_TO_TICKS(5000));
   microlink_destroy(ml);
+  // Hand this task to loop() and wait to be deleted. Only one finished task
+  // fits in the slot; a second one (after a forced timeout) waits its turn.
+  TaskHandle_t self = xTaskGetCurrentTaskHandle();
+  TaskHandle_t expected = nullptr;
+  while (!s_stop_finished.compare_exchange_strong(expected, self)) {
+    expected = nullptr;
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+  for (;;)
+    vTaskSuspend(nullptr);
+}
+
+// Deletes a stop task that has finished. Returns true when it was the current one.
+static bool reap_stop_task() {
+  TaskHandle_t done = s_stop_finished.exchange(nullptr);
+  if (done == nullptr)
+    return false;
+  if (eTaskGetState(done) != eSuspended) {
+    // Still on its way to vTaskSuspend(): deleting a running task would leave
+    // the stack to the idle task again. Put it back for the next loop(), unless
+    // another finished task took the slot meanwhile.
+    TaskHandle_t expected = nullptr;
+    if (s_stop_finished.compare_exchange_strong(expected, done))
+      return false;
+  }
+  vTaskDelete(done);
+  if (done != s_stop_task)
+    return false;  // an older task that had been given up on
+  s_stop_task = nullptr;
   s_stop_in_progress.store(false);
   ESP_LOGI(TAG, "Microlink cleanup complete");
-  vTaskDelete(nullptr);
+  return true;
 }
 
 void TailscaleComponent::apply_debug_log(bool enabled) {
@@ -176,7 +212,8 @@ bool TailscaleComponent::spawn_stop_task_() {
     return true;
   s_stop_in_progress.store(true);
   s_stop_start_ms = millis();
-  if (xTaskCreatePinnedToCore(microlink_stop_task, "ml_stop", 4096, this->pending_stop_ml_, 1, nullptr, 0) != pdPASS) {
+  if (xTaskCreatePinnedToCore(microlink_stop_task, "ml_stop", 4096, this->pending_stop_ml_, 1, &s_stop_task, 0) != pdPASS) {
+    s_stop_in_progress.store(false);
     // Typically out of memory. The instance must still be stopped before a
     // new one may start; loop() tries again.
     return false;
@@ -236,6 +273,7 @@ void TailscaleComponent::start_microlink_() {
     if (millis() - s_stop_start_ms > STOP_TIMEOUT_MS) {
       ESP_LOGW(TAG, "Stop task stuck for %us, force-clearing", (unsigned)(STOP_TIMEOUT_MS / 1000));
       s_stop_in_progress.store(false);
+      s_stop_task = nullptr;  // if it ever finishes, it is deleted as an old task
     } else {
       static uint32_t last_cleanup_log_ms = 0;
       if (millis() - last_cleanup_log_ms > 5000) {
@@ -342,6 +380,7 @@ void TailscaleComponent::loop() {
   if (this->pending_stop_ml_ != nullptr) {
     this->spawn_stop_task_();
   }
+  reap_stop_task();
 
   // microlink had to replace an expired node key while running: the new key is
   // saved, but only a new instance registers with it.

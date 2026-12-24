@@ -10,6 +10,10 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Fixed
+
+- **Without PSRAM, the rare reboot after a VPN restart has a cause and a fix.** The task that stops the old VPN instance deleted itself, and FreeRTOS frees the stack of such a task only later. Its 4 KB were therefore still allocated when the new instance started, at a different place after every restart. In the wrong place they left no free block large enough for the tailnet map (33 KB for 16 peers), the map could not be fetched, and the board rebooted after 90 seconds (2 of 154 restarts measured on an ESP32-C3, see the known issue under 0.5.49). The main loop now deletes the finished task, which frees the stack before the new instance starts. Measured on the ESP32-C3 at the start of the new instance: the largest free block was 34–50 KB before (34.4 KB in 6 of 45 restarts, with 33.9 KB needed) and is 49–84 KB now (66 restarts).
+
 ## [0.5.50] — 2026-12-24
 
 ### Fixed
