@@ -1609,14 +1609,25 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     /* No PSRAM: the buffer reserved for the tailnet map (it is not needed before
      * the registration is over) doubles as this one. Holding it and asking for
      * another 16 KB failed on a fragmented heap, with no word in the log. */
+    /* A RegisterResponse is about 0.5 KB (measured: 350 B from Headscale,
+     * 510 B from Tailscale). Without PSRAM a 16 KB + 8 KB pair is often more
+     * than the largest free block right after a connect, so ask for 4 KB each
+     * there. A response that does not fit is reported, not cut in silence. */
     const bool h2_resp_lent = ml->map_reserve && ml->map_reserve_cap >= 16384;
-    uint8_t *h2_resp = h2_resp_lent ? ml->map_reserve : ml_psram_malloc(16384);
-    if (!h2_resp) { log_alloc_failure("RegisterResponse buffer", 16384); return -1; }
+    const size_t h2_resp_cap = (h2_resp_lent || !ml_small_ram()) ? 16384 : 4096;
+    const size_t resp_cap = ml_small_ram() ? 4096 : 8192;
+    uint8_t *h2_resp = h2_resp_lent ? ml->map_reserve : ml_psram_malloc(h2_resp_cap);
+    if (!h2_resp) { log_alloc_failure("RegisterResponse buffer", h2_resp_cap); return -1; }
     size_t h2_resp_len = 0;
 
-    uint8_t *resp_buf = ml_psram_malloc(8192);
-    if (!resp_buf) { REG_FREE_H2_RESP(); return -1; }
+    uint8_t *resp_buf = ml_psram_malloc(resp_cap);
+    if (!resp_buf) {
+        log_alloc_failure("RegisterResponse body buffer", resp_cap);
+        REG_FREE_H2_RESP();
+        return -1;
+    }
     size_t resp_total = 0;
+    bool reg_resp_cut = false;
 
     /* Accumulate Noise frames into H2 buffer.
      * Scan each frame for H2 END_STREAM on stream 1 to break early
@@ -1634,9 +1645,13 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
 
         ESP_LOGI(TAG, "RegisterResponse Noise frame %d: %d bytes", frame_count, frame_len);
 
-        if (h2_resp_len + frame_len < 16384) {
+        if (h2_resp_len + frame_len < h2_resp_cap) {
             memcpy(h2_resp + h2_resp_len, frame_buf, frame_len);
             h2_resp_len += frame_len;
+        } else {
+            reg_resp_cut = true;   /* the HTTP/2 stream has a hole from here on */
+            free(frame_buf);
+            break;
         }
         free(frame_buf);
 
@@ -1681,9 +1696,11 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
          * Stream 0 = connection-level (SETTINGS, WINDOW_UPDATE, PING) */
         if (f_stream == 1) {
             if (f_type == 0x00 && f_len > 0) {  /* DATA frame */
-                if (resp_total + f_len < 8192) {
+                if (resp_total + f_len < resp_cap) {
                     memcpy(resp_buf + resp_total, h2_resp + fpos, f_len);
                     resp_total += f_len;
+                } else {
+                    reg_resp_cut = true;
                 }
                 if (f_flags & 0x01) got_end_stream = true;
             }
@@ -1703,6 +1720,14 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     }
 
     ESP_LOGI(TAG, "RegisterResponse: %d bytes total data", (int)resp_total);
+    if (reg_resp_cut) {
+        /* Half a response must not count as a registration: an Error or
+         * NodeKeyExpired in it would go unseen. */
+        ESP_LOGE(TAG, "RegisterResponse does not fit the receive buffers (%u / %u bytes)",
+                 (unsigned)h2_resp_cap, (unsigned)resp_cap);
+        free(resp_buf);
+        return -1;
+    }
 
     if (resp_total == 0) {
         ESP_LOGW(TAG, "No DATA frame in RegisterResponse");

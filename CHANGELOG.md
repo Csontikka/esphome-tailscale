@@ -10,6 +10,15 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+### Fixed
+
+- **Boards without PSRAM register on the first try after a reconnect.** The registration asked for a 16 KB and an 8 KB receive buffer for a response of about 0.5 KB. Without PSRAM a 16 KB block was often not free right after a connect, so the registration failed and was retried every second until it fit. Both buffers are 4 KB there now (unchanged with PSRAM). ESP32-C3, 16 peers, 40 reconnects: 54 failed registrations before, none after; the VPN is back in 9.3 s (median, 10.2 s before) and in 10.6 s in 9 of 10 cases (15.7 s before).
+- A registration response that does not fit its buffer is an error now and the registration is tried again; it used to be cut and taken as it was.
+
+### Known issues
+
+- **A board without PSRAM on a large tailnet can still reboot after a VPN restart, about once in 100 restarts.** v0.5.48 said this no longer happens; more restarts showed it still does, only much less often (ESP32-C3, 16 peers: 2 of 257 restarts, 3 of 18 before v0.5.48). In these cases no free block as large as the tailnet map (33 KB) is left even with the VPN stopped, so the buffer cannot be taken in advance. The device comes back by itself after the reboot.
+
 ## [0.5.48] — 2026-12-24
 
 ### Fixed
