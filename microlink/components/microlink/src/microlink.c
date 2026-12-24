@@ -271,6 +271,9 @@ microlink_t *microlink_init(const microlink_config_t *config) {
         return NULL;
     }
 
+    /* Before anything else of this instance is allocated. */
+    ml_coord_reserve_map_buffer(ml);
+
     /* Copy config */
     ml->config = *config;
     if (ml->config.max_peers == 0) ml->config.max_peers = ML_MAX_PEERS;
@@ -322,6 +325,7 @@ microlink_t *microlink_init(const microlink_config_t *config) {
 
     /* Load or generate persistent keys */
     if (load_or_generate_keys(ml) != ESP_OK) {
+        free(ml->map_reserve);
         free(ml);
         return NULL;
     }
@@ -416,6 +420,7 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->events = xEventGroupCreate();
     if (!ml->events) {
         ESP_LOGE(TAG, "Failed to create event group");
+        free(ml->map_reserve);
         free(ml);
         return NULL;
     }
@@ -699,6 +704,7 @@ void microlink_destroy(microlink_t *ml) {
     ml_derp_disconnect(ml);
     ml_derp_free_saved_session(ml);
     if (ml->h2_acc) { free(ml->h2_acc); ml->h2_acc = NULL; ml->h2_acc_len = 0; }
+    free(ml->map_reserve); ml->map_reserve = NULL; ml->map_reserve_cap = 0;
     if (ml->lp_acc) { free(ml->lp_acc); ml->lp_acc = NULL; ml->lp_acc_len = 0; }
 
     /* Deinitialize peer NVS */

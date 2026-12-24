@@ -92,6 +92,57 @@ static bool ml_small_ram(void)
     return cached == 1;
 }
 
+/* No PSRAM: the first tailnet map of an instance needs one block as large as
+ * the map (33 KB for 16 peers). On the first boot the heap is fresh and has
+ * it. After a VPN restart the same heap is free in total, but the tasks and
+ * peers of the new instance land in the holes the old one left, and by the
+ * time the map arrives the largest block can be half that: the fetch fails
+ * until the reconnect ladder gives up and reboots the device (seen on an
+ * ESP32-C3, about one restart in ten). So the size of the last map is
+ * remembered across instances, and a new instance takes the buffer first,
+ * before anything else is allocated. */
+/* Written by the coord task, read by whoever creates the next instance - by
+ * then the coord task of this one has exited. */
+static size_t s_map_need = 0;
+#define ML_MAP_RESERVE_MARGIN 1024         /* a map that grew a little still fits */
+#define ML_MAP_RESERVE_MAX    (48 * 1024)  /* larger maps do not fit without PSRAM anyway */
+
+void ml_coord_reserve_map_buffer(microlink_t *ml)
+{
+    if (!ml_small_ram() || s_map_need == 0 || ml->map_reserve) return;
+    size_t cap = s_map_need + ML_MAP_RESERVE_MARGIN;
+    ml->map_reserve = malloc(cap);
+    if (!ml->map_reserve) {
+        /* The allocator serves a request only from the size class above it, so
+         * a free block a little larger than the map can be refused. Take the
+         * largest block it does hand out, then grow it in place into the rest
+         * of that block - what the receive path does when it grows frame by
+         * frame. */
+        size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT);
+        uint8_t *p = largest >= s_map_need / 2 ? malloc(largest) : NULL;
+        if (p) {
+            uint8_t *q = realloc(p, cap);
+            if (!q) { cap = s_map_need; q = realloc(p, cap); }
+            if (q) {
+                p = q;
+            } else {
+                /* Too small to hold the map: it would only take memory from
+                 * what this instance is about to allocate. */
+                free(p);
+                p = NULL;
+            }
+        }
+        ml->map_reserve = p;
+    }
+    ml->map_reserve_cap = ml->map_reserve ? cap : 0;
+    if (ml->map_reserve) {
+        ESP_LOGI(TAG, "Reserved %u bytes for the tailnet map (last one: %u)", (unsigned)cap, (unsigned)s_map_need);
+    } else {
+        ESP_LOGW(TAG, "Could not reserve %u bytes for the tailnet map (largest block %u)",
+                 (unsigned)cap, (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+    }
+}
+
 /* noise_recv_into(): the 3-byte Noise header was consumed but the frame was
  * not (no room / no memory). The byte stream is no longer aligned, so the
  * session must be closed - this must never be mistaken for "no data yet". */
@@ -1457,6 +1508,7 @@ static cJSON *build_hostinfo(microlink_t *ml) {
     return hostinfo;
 }
 
+#define REG_FREE_H2_RESP() do { if (!h2_resp_lent) free(h2_resp); } while (0)
 static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     int64_t t_reg_start = esp_timer_get_time();
 
@@ -1554,12 +1606,16 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
 
     /* Read RegisterResponse - accumulate all Noise frames into H2 buffer first,
      * then parse H2 frames (same pattern as MapResponse). */
-    uint8_t *h2_resp = ml_psram_malloc(16384);
-    if (!h2_resp) return -1;
+    /* No PSRAM: the buffer reserved for the tailnet map (it is not needed before
+     * the registration is over) doubles as this one. Holding it and asking for
+     * another 16 KB failed on a fragmented heap, with no word in the log. */
+    const bool h2_resp_lent = ml->map_reserve && ml->map_reserve_cap >= 16384;
+    uint8_t *h2_resp = h2_resp_lent ? ml->map_reserve : ml_psram_malloc(16384);
+    if (!h2_resp) { log_alloc_failure("RegisterResponse buffer", 16384); return -1; }
     size_t h2_resp_len = 0;
 
     uint8_t *resp_buf = ml_psram_malloc(8192);
-    if (!resp_buf) { free(h2_resp); return -1; }
+    if (!resp_buf) { REG_FREE_H2_RESP(); return -1; }
     size_t resp_total = 0;
 
     /* Accumulate Noise frames into H2 buffer.
@@ -1636,7 +1692,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
 
         fpos += f_len;
     }
-    free(h2_resp);
+    REG_FREE_H2_RESP();
 
     /* Send connection-level WINDOW_UPDATE for RegisterResponse.
      * Stream 1 is closed (END_STREAM received), only update connection level. */
@@ -1863,6 +1919,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
 
     return 0;
 }
+#undef REG_FREE_H2_RESP
 
 /* ============================================================================
  * State: FETCH_PEERS - Send MapRequest, parse MapResponse
@@ -3009,6 +3066,12 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
             return -1;
         }
         h2_cap = ML_H2_BUFFER_SIZE;
+    } else if (ml->map_reserve) {
+        /* The buffer taken at init; from here on it is this exchange's own. */
+        h2_recv = ml->map_reserve;
+        h2_cap = ml->map_reserve_cap;
+        ml->map_reserve = NULL;
+        ml->map_reserve_cap = 0;
     }
     size_t h2_total = 0;
     size_t json_total = 0;
@@ -3191,6 +3254,11 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
         fpos += f_len;
     }
     uint8_t *resp_buf = h2_recv;   /* same allocation, now holding the JSON */
+    if (small_ram && json_total > 0) {
+        /* What the next instance reserves at init. The latest size, not the
+         * largest ever: a tailnet that shrank must not keep a large reserve. */
+        s_map_need = (h2_total + 1 <= ML_MAP_RESERVE_MAX) ? h2_total + 1 : 0;
+    }
     if (small_ram && resp_buf && json_total > 0) {
         /* Hand the HTTP/2 framing overhead back before cJSON builds its tree.
          * +1: the parser NUL-terminates at resp_buf[json_total]. */
@@ -3217,7 +3285,13 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
          * long-poll and take the initial netmap from there. */
         ESP_LOGW(TAG, "Empty MapResponse — control plane defers the netmap "
                       "to the streaming long-poll (Headscale >= 0.26)");
-        free(resp_buf);
+        if (small_ram && send_request && resp_buf && h2_cap && !ml->map_reserve) {
+            /* The map is still to come, on the long-poll: keep the buffer for it. */
+            ml->map_reserve = resp_buf;
+            ml->map_reserve_cap = h2_cap;
+        } else {
+            free(resp_buf);
+        }
         return send_request ? 1 : -1;
     }
 
