@@ -465,6 +465,8 @@ This ESPHome component wraps microlink in a `PollingComponent`, feeds it your au
 
 Tailscale tries to make every peer-to-peer connection a **direct** UDP path. When that fails (strict NAT, UDP-blocked networks, etc.) it falls back to **DERP**: relays operated by Tailscale that tunnel traffic for you. DERP is encrypted end-to-end — the relays only see ciphertext — but they add latency.
 
+The device keeps one relay connection to its home region. On boards with PSRAM it also opens a connection to the home region of a peer it has something to send to, when that is a different region (at most two at a time, closed after 60 s without use), so that connections the device starts itself work as well. Boards without PSRAM have no memory for that and use the home relay only.
+
 The `VPN Peers Direct` and `VPN Peers DERP` sensors tell you at a glance how your peers are connected. The `HA API Connection Route` sensor tells you specifically which path Home Assistant is using *right now*.
 
 > **Note:** There is **no DERP switch**. microlink always needs DERP available as a fallback (it hardcodes this internally). Turning DERP off would only disrupt the tunnel without actually disabling DERP, so the switch was removed.

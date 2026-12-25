@@ -305,6 +305,7 @@ typedef struct {
     uint8_t *data;              /* Heap-allocated payload (caller frees on failure) */
     size_t len;                 /* Payload length */
     uint8_t frame_type;         /* DERP frame type (0x04 = SendPacket) */
+    uint8_t conn_idx;           /* Non-SendPacket frames: 0 = home, n = derp_extra[n-1] */
 } ml_derp_tx_item_t;
 
 /* Received packet (from net_io to disco/wg queues) */
@@ -535,7 +536,21 @@ typedef struct {
     mbedtls_ssl_session saved_session;
     bool have_saved_session;
     char saved_session_name[64];    /* relay hostname the session was verified for */
+    uint16_t region_id;             /* Extra connections: the region they are open to */
+    uint64_t last_used_ms;          /* Extra connections: last RecvPacket or frame we sent */
+    uint32_t pkts_tx, pkts_rx;      /* SendPacket / RecvPacket frames since the open (extra connections) */
 } ml_derp_conn_t;
+
+/* Extra relay connections to peers' home regions: a region only forwards to
+ * clients connected to it (tailscale magicsock keeps one client per region). */
+#define ML_DERP_EXTRA_CONNS     2
+#define ML_DERP_ROUTES          32
+
+/* Which connection last delivered a RecvPacket from a peer (magicsock derpRoute). */
+typedef struct {
+    uint8_t key[32];
+    uint8_t conn;                   /* 0 = empty, else connection index + 1 (index 0 = home, n = derp_extra[n-1]) */
+} ml_derp_route_t;
 
 /* ============================================================================
  * Main Context
@@ -611,6 +626,16 @@ struct microlink_s {
     /* DERP connection (owned exclusively by DERP I/O task after connect) */
     /* Connection setup by coord task, then handed to DERP I/O task */
     ml_derp_conn_t derp;
+    /* Extra relay connections, opened and closed by the DERP I/O task on demand.
+     * derp_route: written by the RX path and the I/O task under a spinlock.
+     * derp_extra_retry: regions whose open failed, not retried until until_ms. */
+    ml_derp_conn_t derp_extra[ML_DERP_EXTRA_CONNS];
+    ml_derp_route_t derp_route[ML_DERP_ROUTES];
+    uint8_t derp_route_next;
+    struct {
+        uint16_t region;
+        uint64_t until_ms;
+    } derp_extra_retry[4];
 
     /* Sockets for net_io select() loop */
     int disco_sock4;                    /* UDP socket for DISCO + direct WG */
