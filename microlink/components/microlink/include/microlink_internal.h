@@ -526,7 +526,7 @@ typedef struct {
     int sockfd;                     /* Raw TCP socket */
     mbedtls_ssl_context ssl;        /* TLS context (owned exclusively by DERP I/O task) */
     mbedtls_ssl_config ssl_conf;
-    bool connected;
+    volatile bool connected;        /* cleared by the writer before a teardown; the reader re-checks it */
     volatile bool rx_parked;        /* reader sets true when NOT touching the ssl context */
     uint64_t last_recv_ms;          /* For keepalive watchdog */
     /* TLS session saved from the last successful connect so that the next

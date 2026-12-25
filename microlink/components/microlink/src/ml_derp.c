@@ -495,7 +495,10 @@ static void dispatch_derp_frame(microlink_t *ml, int idx, uint8_t frame_type,
  * Try to read one DERP frame.
  * Uses mbedtls recv_timeout (100ms) so ssl_read never blocks indefinitely.
  * Returns: 1 = frame read and dispatched, 0 = timeout (no data), <0 = error
+ * (DERP_READ_ABORTED = the writer marked the connection down, not an error)
  */
+#define DERP_READ_ABORTED  (-2)
+
 static int poll_derp_read(microlink_t *ml, ml_derp_conn_t *c, int idx) {
     if (!c->connected || c->sockfd < 0) return -1;
 
@@ -544,7 +547,7 @@ static int poll_derp_read(microlink_t *ml, ml_derp_conn_t *c, int idx) {
         /* The connection was marked down under us: leave its ssl context. */
         if (!c->connected) {
             free(buf);
-            return -1;
+            return DERP_READ_ABORTED;
         }
         /* Safety timeout: 5 seconds for payload */
         if (ml_get_time_ms() - payload_start > 5000) {
@@ -655,6 +658,7 @@ static esp_err_t derp_conn_open(microlink_t *ml, ml_derp_conn_t *c, uint16_t reg
 static void derp_extra_close(microlink_t *ml, int idx, const char *why) {
     ml_derp_conn_t *c = derp_conn_at(ml, idx);
     c->connected = false;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* visible to the reader before rx_parked is read */
     if (c->sockfd < 0) return;
     /* The reader may be inside this ssl context for as long as a payload
      * takes. Shutting the socket down makes its read return at once; if it
@@ -823,6 +827,7 @@ void ml_derp_tx_task(void *arg) {
                  * first, then busy-wait (<=200ms) for the reader to park
                  * (rx_parked=true => not touching ssl) before destroying it. */
                 ml->derp.connected = false;
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
                 for (int i = 0; i < 20 && !ml->derp.rx_parked; i++)
                     vTaskDelay(pdMS_TO_TICKS(10));
                 ml_derp_disconnect(ml);
@@ -902,10 +907,17 @@ void ml_derp_tx_task(void *arg) {
             ml_derp_conn_t *x = &ml->derp_extra[i];
             if (x->sockfd < 0) continue;
             if (!x->connected) {
-                derp_extra_close(ml, i + 1, "read error");
+                /* Marked down by the reader, or a close that was deferred:
+                 * free it once the reader is out, without waiting here. */
+                if (x->rx_parked) derp_extra_close(ml, i + 1, "down");
             } else if (loop_start > x->last_used_ms &&
                        loop_start - x->last_used_ms > DERP_EXTRA_IDLE_MS) {
                 derp_extra_close(ml, i + 1, "idle");
+            } else if (loop_start > x->last_recv_ms &&
+                       loop_start - x->last_recv_ms > ML_DERP_STALE_MS) {
+                /* In use but silent past the relay's keepalive interval:
+                 * a dead link, the peer goes back to the home relay. */
+                derp_extra_close(ml, i + 1, "no data from the relay");
             }
         }
 
@@ -998,6 +1010,7 @@ void ml_derp_rx_task(void *arg) {
             continue;
         }
         ml->derp.rx_parked = false;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* parked=false is visible before connected is read */
         bool got = false;
         for (int burst = 0; burst < 32; burst++) {
             if (!ml->derp.connected) break;   /* re-check before each read, closes the race */
@@ -1006,8 +1019,8 @@ void ml_derp_rx_task(void *arg) {
                 s_derp_frames_rx++;
                 ml->derp.last_recv_ms = ml_get_time_ms();
                 got = true;
-            } else if (ret == 0) {
-                break;                         /* no data right now */
+            } else if (ret == 0 || ret == DERP_READ_ABORTED) {
+                break;                         /* no data right now, or the writer is tearing it down */
             } else {
                 ESP_LOGW(TAG, "DERP read error: %d", ret);
                 ml->derp.connected = false;
@@ -1022,6 +1035,7 @@ void ml_derp_rx_task(void *arg) {
         for (int i = 0; i < ml->derp_extra_n; i++) {
             ml_derp_conn_t *x = &ml->derp_extra[i];
             x->rx_parked = false;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             for (int burst = 0; burst < 32 && x->connected && x->sockfd >= 0; burst++) {
                 if (mbedtls_ssl_get_bytes_avail(&x->ssl) == 0) {
                     fd_set rd;
@@ -1035,7 +1049,7 @@ void ml_derp_rx_task(void *arg) {
                     s_derp_frames_rx++;
                     x->last_recv_ms = ml_get_time_ms();
                     got = true;
-                } else if (ret == 0) {
+                } else if (ret == 0 || ret == DERP_READ_ABORTED) {
                     break;
                 } else {
                     ESP_LOGW(TAG, "DERP extra: region %u read error %d", x->region_id, ret);
@@ -1190,7 +1204,34 @@ static esp_err_t derp_conn_open(microlink_t *ml, ml_derp_conn_t *c, uint16_t reg
      * physical uplink, not the WG default route — see ml_bind_sock_to_upstream). */
     ml_bind_sock_to_upstream(ml, sock);
 
-    if (ml_connect(sock, res->ai_addr, res->ai_addrlen) < 0) {
+    int conn_rc;
+    if (is_home) {
+        conn_rc = ml_connect(sock, res->ai_addr, res->ai_addrlen);
+    } else {
+        /* An extra connection is opened by the task that also writes to the
+         * home relay, so its TCP connect is bounded too: non-blocking connect,
+         * then wait for the socket to become writable. */
+        int fl = ml_fcntl(sock, F_GETFL, 0);
+        ml_fcntl(sock, F_SETFL, (fl < 0 ? 0 : fl) | O_NONBLOCK);
+        conn_rc = ml_connect(sock, res->ai_addr, res->ai_addrlen);
+        if (conn_rc < 0 && errno == EINPROGRESS) {
+            fd_set wr;
+            FD_ZERO(&wr);
+            FD_SET(sock, &wr);
+            struct timeval ctv = { .tv_sec = tmo_ms / 1000, .tv_usec = (tmo_ms % 1000) * 1000 };
+            int so_err = 0;
+            socklen_t so_len = sizeof(so_err);
+            if (ml_select_fds(sock + 1, NULL, &wr, NULL, &ctv) <= 0) {
+                errno = ETIMEDOUT;
+            } else if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &so_len) < 0 || so_err != 0) {
+                errno = so_err ? so_err : errno;
+            } else {
+                conn_rc = 0;
+            }
+        }
+        if (conn_rc == 0) ml_fcntl(sock, F_SETFL, fl < 0 ? 0 : fl);
+    }
+    if (conn_rc < 0) {
         ESP_LOGE(TAG, "TCP connect failed: %d", errno);
         ml_close_sock(sock);
         ml_freeaddrinfo(res);
