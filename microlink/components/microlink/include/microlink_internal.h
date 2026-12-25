@@ -545,6 +545,7 @@ typedef struct {
  * clients connected to it (tailscale magicsock keeps one client per region). */
 #define ML_DERP_EXTRA_CONNS     2
 #define ML_DERP_ROUTES          32
+#define ML_DERP_EXTRA_RETRIES   8
 
 /* Which connection last delivered a RecvPacket from a peer (magicsock derpRoute). */
 typedef struct {
@@ -635,7 +636,7 @@ struct microlink_s {
     struct {
         uint16_t region;
         uint64_t until_ms;
-    } derp_extra_retry[4];
+    } derp_extra_retry[ML_DERP_EXTRA_RETRIES];
 
     /* Sockets for net_io select() loop */
     int disco_sock4;                    /* UDP socket for DISCO + direct WG */
