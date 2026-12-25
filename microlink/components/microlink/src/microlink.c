@@ -309,7 +309,23 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->stun_sock = -1;
     ml->stun_sock6 = -1;
     ml->derp.sockfd = -1;
-    for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+    /* Extra relay connections: only with PSRAM. Measured on an ESP32-C3, one
+     * extra TLS connection takes about 23 KB of the 49 KB free and a second
+     * fails to allocate. Without the tables the single home connection is
+     * used, as before. */
+    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) != 0) {
+        ml->derp_extra = ml_psram_calloc(ML_DERP_EXTRA_CONNS, sizeof(ml_derp_conn_t));
+        ml->derp_route = ml_psram_calloc(ML_DERP_ROUTES, sizeof(ml_derp_route_t));
+        if (ml->derp_extra && ml->derp_route) {
+            ml->derp_extra_n = ML_DERP_EXTRA_CONNS;
+        } else {
+            free(ml->derp_extra);
+            free(ml->derp_route);
+            ml->derp_extra = NULL;
+            ml->derp_route = NULL;
+        }
+    }
+    for (int i = 0; i < ml->derp_extra_n; i++) {
         ml->derp_extra[i].sockfd = -1;
         ml->derp_extra[i].rx_parked = true;
     }
@@ -330,6 +346,8 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     /* Load or generate persistent keys */
     if (load_or_generate_keys(ml) != ESP_OK) {
         free(ml->map_reserve);
+        free(ml->derp_extra);
+        free(ml->derp_route);
         free(ml);
         return NULL;
     }
@@ -425,6 +443,8 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     if (!ml->events) {
         ESP_LOGE(TAG, "Failed to create event group");
         free(ml->map_reserve);
+        free(ml->derp_extra);
+        free(ml->derp_route);
         free(ml);
         return NULL;
     }
@@ -615,7 +635,7 @@ esp_err_t microlink_stop(microlink_t *ml) {
      * without invalidating the fd, so each task still closes its own socket
      * in its normal error path and there is no double-close / fd-reuse race. */
     if (ml->derp.sockfd >= 0) shutdown(ml->derp.sockfd, SHUT_RDWR);
-    for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+    for (int i = 0; i < ml->derp_extra_n; i++) {
         if (ml->derp_extra[i].sockfd >= 0) shutdown(ml->derp_extra[i].sockfd, SHUT_RDWR);
     }
     if (ml->coord_sock >= 0)  shutdown(ml->coord_sock,  SHUT_RDWR);
@@ -766,6 +786,8 @@ void microlink_destroy(microlink_t *ml) {
     memset(ml->wg_private_key, 0, 32);
     memset(ml->disco_private_key, 0, 32);
 
+    free(ml->derp_extra);
+    free(ml->derp_route);
     free(ml);
     ESP_LOGI(TAG, "Destroyed");
 }
