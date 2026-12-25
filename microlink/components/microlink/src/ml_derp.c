@@ -359,6 +359,7 @@ static ml_derp_conn_t *derp_conn_at(microlink_t *ml, int idx) {
 static portMUX_TYPE s_route_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static void route_set(microlink_t *ml, const uint8_t *key, int idx) {
+    if (!ml->derp_route) return;
     taskENTER_CRITICAL(&s_route_lock);
     int slot = -1;
     for (int i = 0; i < ML_DERP_ROUTES; i++) {
@@ -382,6 +383,7 @@ static void route_set(microlink_t *ml, const uint8_t *key, int idx) {
 /* Connection index the peer was last heard on, or -1. */
 static int route_get(microlink_t *ml, const uint8_t *key) {
     int idx = -1;
+    if (!ml->derp_route) return idx;
     taskENTER_CRITICAL(&s_route_lock);
     for (int i = 0; i < ML_DERP_ROUTES; i++) {
         if (ml->derp_route[i].conn && memcmp(ml->derp_route[i].key, key, 32) == 0) {
@@ -395,6 +397,7 @@ static int route_get(microlink_t *ml, const uint8_t *key) {
 
 /* Forget routes through connection idx; key NULL = every peer, idx < 0 = every connection. */
 static void route_clear(microlink_t *ml, const uint8_t *key, int idx) {
+    if (!ml->derp_route) return;
     taskENTER_CRITICAL(&s_route_lock);
     for (int i = 0; i < ML_DERP_ROUTES; i++) {
         ml_derp_route_t *r = &ml->derp_route[i];
@@ -684,15 +687,13 @@ static int derp_pick_conn(microlink_t *ml, const uint8_t *dest) {
     /* Without PSRAM there is no room for another TLS connection: measured on
      * an ESP32-C3, one costs about 23 KB of a 49 KB free heap and a second
      * fails to allocate. Those boards keep the single home connection. */
-    static int8_t s_no_psram = -1;
-    if (s_no_psram < 0) s_no_psram = (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) ? 1 : 0;
-    if (s_no_psram) return 0;
+    if (ml->derp_extra_n == 0) return 0;
 
     uint16_t region = peer_home_region(ml, dest);
     if (region == 0 || region == ml->derp_home_region) return 0;
 
     uint64_t now = ml_get_time_ms();
-    for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+    for (int i = 0; i < ml->derp_extra_n; i++) {
         if (ml->derp_extra[i].connected && ml->derp_extra[i].region_id == region) return i + 1;
     }
     for (int i = 0; i < ML_DERP_EXTRA_RETRIES; i++) {
@@ -701,7 +702,7 @@ static int derp_pick_conn(microlink_t *ml, const uint8_t *dest) {
 
     /* A free slot, else the least recently used one. */
     int slot = 0;
-    for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+    for (int i = 0; i < ml->derp_extra_n; i++) {
         if (ml->derp_extra[i].sockfd < 0) { slot = i; break; }
         if (ml->derp_extra[i].last_used_ms < ml->derp_extra[slot].last_used_ms) slot = i;
     }
@@ -897,7 +898,7 @@ void ml_derp_tx_task(void *arg) {
 
         /* Extra connections: free one the reader marked down after a read
          * error, close one nobody used for a while. */
-        for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+        for (int i = 0; i < ml->derp_extra_n; i++) {
             ml_derp_conn_t *x = &ml->derp_extra[i];
             if (x->sockfd < 0) continue;
             if (!x->connected) {
@@ -932,7 +933,7 @@ void ml_derp_tx_task(void *arg) {
                 }
                 int ci = (item.frame_type == DERP_FRAME_SEND_PACKET)
                              ? derp_pick_conn(ml, item.dest_pubkey)
-                             : (item.conn_idx <= ML_DERP_EXTRA_CONNS ? item.conn_idx : 0);
+                             : (item.conn_idx <= ml->derp_extra_n ? item.conn_idx : 0);
                 ml_derp_conn_t *c = derp_conn_at(ml, ci);
                 if (!c->connected) {
                     free(item.data);
@@ -1018,7 +1019,7 @@ void ml_derp_rx_task(void *arg) {
          * costs no read. rx_parked goes false before the connected check (the
          * home protocol), true again when we are out of its ssl context. A
          * read error only marks it down; the I/O task frees it. */
-        for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+        for (int i = 0; i < ml->derp_extra_n; i++) {
             ml_derp_conn_t *x = &ml->derp_extra[i];
             x->rx_parked = false;
             for (int burst = 0; burst < 32 && x->connected && x->sockfd >= 0; burst++) {
@@ -1587,7 +1588,7 @@ void ml_derp_disconnect(microlink_t *ml) {
 
     /* Extra connections go with home: routes and peer regions are rebuilt
      * from what arrives on the new connection. */
-    for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+    for (int i = 0; i < ml->derp_extra_n; i++) {
         if (ml->derp_extra[i].sockfd >= 0) derp_extra_close(ml, i + 1, "home disconnect");
     }
     route_clear(ml, NULL, -1);

@@ -630,8 +630,12 @@ struct microlink_s {
     /* Extra relay connections, opened and closed by the DERP I/O task on demand.
      * derp_route: written by the RX path and the I/O task under a spinlock.
      * derp_extra_retry: regions whose open failed, not retried until until_ms. */
-    ml_derp_conn_t derp_extra[ML_DERP_EXTRA_CONNS];
-    ml_derp_route_t derp_route[ML_DERP_ROUTES];
+    /* Allocated in microlink_init() only on boards with PSRAM, else NULL and
+     * derp_extra_n is 0: without PSRAM the context lives in internal RAM,
+     * where the two unused TLS contexts cost memory the tailnet map needs. */
+    ml_derp_conn_t *derp_extra;         /* derp_extra_n entries */
+    ml_derp_route_t *derp_route;        /* ML_DERP_ROUTES entries */
+    uint8_t derp_extra_n;
     uint8_t derp_route_next;
     struct {
         uint16_t region;
