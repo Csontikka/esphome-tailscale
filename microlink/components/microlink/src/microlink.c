@@ -309,6 +309,10 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->stun_sock = -1;
     ml->stun_sock6 = -1;
     ml->derp.sockfd = -1;
+    for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+        ml->derp_extra[i].sockfd = -1;
+        ml->derp_extra[i].rx_parked = true;
+    }
 
     /* Resolve timing (0 = use defaults from #defines) */
     ml->t_disco_heartbeat_ms = ml->config.disco_heartbeat_ms ? ml->config.disco_heartbeat_ms : ML_DISCO_HEARTBEAT_MS;
@@ -611,6 +615,9 @@ esp_err_t microlink_stop(microlink_t *ml) {
      * without invalidating the fd, so each task still closes its own socket
      * in its normal error path and there is no double-close / fd-reuse race. */
     if (ml->derp.sockfd >= 0) shutdown(ml->derp.sockfd, SHUT_RDWR);
+    for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+        if (ml->derp_extra[i].sockfd >= 0) shutdown(ml->derp_extra[i].sockfd, SHUT_RDWR);
+    }
     if (ml->coord_sock >= 0)  shutdown(ml->coord_sock,  SHUT_RDWR);
     /* TLS control-plane connection: coord_sock is -1 and the fd lives inside
      * the esp_tls handle — shut that down too so a blocked esp_tls_conn_read

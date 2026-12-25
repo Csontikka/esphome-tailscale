@@ -146,7 +146,7 @@ static const uint8_t DISCO_MAGIC[6] = { 'T', 'S', 0xf0, 0x9f, 0x92, 0xac };
  * Read exactly `len` bytes via TLS with timeout and WANT_READ retry.
  * Returns number of bytes read on success, -1 on error, -2 on timeout.
  */
-static int derp_tls_read_all(microlink_t *ml, uint8_t *data, size_t len, int timeout_ms) {
+static int derp_tls_read_all(ml_derp_conn_t *c, uint8_t *data, size_t len, int timeout_ms) {
     size_t received = 0;
     uint64_t start_ms = ml_get_time_ms();
 
@@ -157,7 +157,7 @@ static int derp_tls_read_all(microlink_t *ml, uint8_t *data, size_t len, int tim
             return -2;
         }
 
-        int ret = mbedtls_ssl_read(&ml->derp.ssl, data + received, len - received);
+        int ret = mbedtls_ssl_read(&c->ssl, data + received, len - received);
         if (ret < 0) {
             if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
                 ret == MBEDTLS_ERR_SSL_TIMEOUT) {
@@ -184,10 +184,10 @@ static int derp_tls_read_all(microlink_t *ml, uint8_t *data, size_t len, int tim
 /**
  * Read a DERP frame header (5 bytes: type + 4-byte BE length) with timeout.
  */
-static esp_err_t derp_recv_frame_header(microlink_t *ml, uint8_t *type,
+static esp_err_t derp_recv_frame_header(ml_derp_conn_t *c, uint8_t *type,
                                           uint32_t *len, int timeout_ms) {
     uint8_t header[5];
-    int ret = derp_tls_read_all(ml, header, 5, timeout_ms);
+    int ret = derp_tls_read_all(c, header, 5, timeout_ms);
     if (ret < 0) {
         return (ret == -2) ? ESP_ERR_TIMEOUT : ESP_FAIL;
     }
@@ -206,7 +206,7 @@ static esp_err_t derp_recv_frame_header(microlink_t *ml, uint8_t *type,
  * Returns bytes written on success, -1 on error.
  * No mutex needed — called only from the DERP I/O task.
  */
-static int derp_tls_write_all(microlink_t *ml, const uint8_t *data, size_t len) {
+static int derp_tls_write_all(ml_derp_conn_t *c, const uint8_t *data, size_t len) {
     size_t written = 0;
     int retries = 0;
     /* 300 * 10ms = 3s max (was 1s). A full TLS send buffer under a burst is
@@ -223,7 +223,7 @@ static int derp_tls_write_all(microlink_t *ml, const uint8_t *data, size_t len) 
     const int max_retries = 300;
 
     while (written < len) {
-        int ret = mbedtls_ssl_write(&ml->derp.ssl, data + written, len - written);
+        int ret = mbedtls_ssl_write(&c->ssl, data + written, len - written);
         if (ret < 0) {
             if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
                 ret == MBEDTLS_ERR_SSL_TIMEOUT) {
@@ -247,7 +247,7 @@ static int derp_tls_write_all(microlink_t *ml, const uint8_t *data, size_t len) 
  * Header + payload go out as ONE buffer / one write so the 5-byte header never
  * becomes its own tiny TCP segment (which, with the prior two-write split,
  * fragmented every frame and fed the Nagle stall). 2026-05-27. */
-static int derp_write_frame(microlink_t *ml, uint8_t type,
+static int derp_write_frame(ml_derp_conn_t *c, uint8_t type,
                              const uint8_t *payload, uint32_t len) {
     uint32_t total = 5 + len;
     uint8_t *buf = ml_psram_malloc(total);
@@ -258,7 +258,7 @@ static int derp_write_frame(microlink_t *ml, uint8_t type,
     buf[3] = (len >> 8) & 0xFF;
     buf[4] = len & 0xFF;
     if (len > 0 && payload) memcpy(buf + 5, payload, len);
-    int ret = derp_tls_write_all(ml, buf, total);
+    int ret = derp_tls_write_all(c, buf, total);
     free(buf);
     return ret < 0 ? -1 : 0;
 }
@@ -268,7 +268,7 @@ static int derp_write_frame(microlink_t *ml, uint8_t type,
  * in ONE buffer and writes it once — single TLS record, single TCP segment, no
  * tiny-header fragment. (Bypasses derp_write_frame to avoid a second alloc+copy
  * on this hot path.) 2026-05-27. */
-static int derp_send_packet(microlink_t *ml, const uint8_t *dest_key,
+static int derp_send_packet(ml_derp_conn_t *c, const uint8_t *dest_key,
                               const uint8_t *data, size_t len) {
     uint32_t body = 32 + (uint32_t)len;          /* dest key + payload */
     uint32_t total = 5 + body;                    /* + DERP frame header */
@@ -283,7 +283,7 @@ static int derp_send_packet(microlink_t *ml, const uint8_t *dest_key,
     memcpy(frame + 5, dest_key, 32);
     memcpy(frame + 5 + 32, data, len);
 
-    int ret = derp_tls_write_all(ml, frame, total);
+    int ret = derp_tls_write_all(c, frame, total);
     if (ret >= 0) ret = 0;
     if (ret < 0) {
         ESP_LOGW(TAG, "derp_send_packet FAILED: dest=%02x%02x%02x%02x len=%d",
@@ -342,12 +342,93 @@ static void route_derp_packet(microlink_t *ml, uint8_t *data, size_t len,
     }
 }
 
-/* Dispatch a received DERP frame */
-static void dispatch_derp_frame(microlink_t *ml, uint8_t frame_type,
+/* ============================================================================
+ * Extra relay connections (tailscale magicsock: one derp client per region,
+ * derpRoute remembers where each peer was last heard from)
+ *
+ * Connection index: 0 = ml->derp (home), n = ml->derp_extra[n - 1].
+ * ========================================================================== */
+
+static ml_derp_conn_t *derp_conn_at(microlink_t *ml, int idx) {
+    return idx == 0 ? &ml->derp : &ml->derp_extra[idx - 1];
+}
+
+/* The RX path writes routes and the I/O task reads and clears them; the lock
+ * keeps a lookup from matching a half-written key. */
+static portMUX_TYPE s_route_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void route_set(microlink_t *ml, const uint8_t *key, int idx) {
+    taskENTER_CRITICAL(&s_route_lock);
+    int slot = -1;
+    for (int i = 0; i < ML_DERP_ROUTES; i++) {
+        if (ml->derp_route[i].conn && memcmp(ml->derp_route[i].key, key, 32) == 0) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && !ml->derp_route[i].conn) slot = i;
+    }
+    if (slot < 0) {
+        /* Table full: overwrite in turn. A lost route only costs the peer's
+         * home-region guess on the next send. */
+        slot = ml->derp_route_next;
+        ml->derp_route_next = (uint8_t)((slot + 1) % ML_DERP_ROUTES);
+    }
+    memcpy(ml->derp_route[slot].key, key, 32);
+    ml->derp_route[slot].conn = (uint8_t)(idx + 1);
+    taskEXIT_CRITICAL(&s_route_lock);
+}
+
+/* Connection index the peer was last heard on, or -1. */
+static int route_get(microlink_t *ml, const uint8_t *key) {
+    int idx = -1;
+    taskENTER_CRITICAL(&s_route_lock);
+    for (int i = 0; i < ML_DERP_ROUTES; i++) {
+        if (ml->derp_route[i].conn && memcmp(ml->derp_route[i].key, key, 32) == 0) {
+            idx = ml->derp_route[i].conn - 1;
+            break;
+        }
+    }
+    taskEXIT_CRITICAL(&s_route_lock);
+    return idx;
+}
+
+/* Forget routes through connection idx; key NULL = every peer, idx < 0 = every connection. */
+static void route_clear(microlink_t *ml, const uint8_t *key, int idx) {
+    taskENTER_CRITICAL(&s_route_lock);
+    for (int i = 0; i < ML_DERP_ROUTES; i++) {
+        ml_derp_route_t *r = &ml->derp_route[i];
+        if (!r->conn) continue;
+        if (idx >= 0 && r->conn != idx + 1) continue;
+        if (key && memcmp(r->key, key, 32) != 0) continue;
+        r->conn = 0;
+    }
+    taskEXIT_CRITICAL(&s_route_lock);
+}
+
+/* Home region of a peer from the netmap (Node.HomeDERP), 0 if unknown. The
+ * peer table belongs to wg_mgr; like coord and the httpd this reads it without
+ * a lock and keeps only a copy of the region. A torn read can only pick the
+ * wrong relay for one packet. */
+static uint16_t peer_home_region(microlink_t *ml, const uint8_t *key) {
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        const ml_peer_t *p = &ml->peers[i];
+        if (p->active && memcmp(p->public_key, key, 32) == 0) {
+            /* No connection is opened for a peer the netmap calls offline:
+             * the probes every peer gets would dial its region for nothing. */
+            return p->online ? p->derp_region : 0;
+        }
+    }
+    return 0;
+}
+
+/* Dispatch a received DERP frame that arrived on connection idx */
+static void dispatch_derp_frame(microlink_t *ml, int idx, uint8_t frame_type,
                                  uint8_t *src_key, uint8_t *payload, size_t payload_len) {
     switch (frame_type) {
     case DERP_FRAME_RECV_PACKET:
         if (payload) {
+            route_set(ml, src_key, idx);
+            if (idx > 0) { derp_conn_at(ml, idx)->last_used_ms = ml_get_time_ms(); derp_conn_at(ml, idx)->pkts_rx++; }
             ESP_LOGD(TAG, "DERP RecvPacket: %d bytes from %02x%02x%02x%02x, hdr=%02x",
                      (int)payload_len,
                      src_key[0], src_key[1], src_key[2], src_key[3],
@@ -365,7 +446,21 @@ static void dispatch_derp_frame(microlink_t *ml, uint8_t frame_type,
         /* Echo ping data back as PONG directly (single-threaded, safe to write) */
         if (payload && payload_len > 0) {
             ESP_LOGD(TAG, "DERP PING received, sending PONG");
-            derp_write_frame(ml, DERP_FRAME_PONG, payload, payload_len);
+            if (idx == 0) {
+                derp_write_frame(&ml->derp, DERP_FRAME_PONG, payload, payload_len);
+            } else {
+                /* The PONG must leave on the connection the PING came in on;
+                 * the I/O task owns the writes on extra connections. */
+                ml_derp_tx_item_t pong = {
+                    .data = payload,
+                    .len = payload_len,
+                    .frame_type = DERP_FRAME_PONG,
+                    .conn_idx = (uint8_t)idx,
+                };
+                if (xQueueSend(ml->derp_tx_queue, &pong, 0) == pdTRUE) {
+                    return;  /* payload ownership transferred */
+                }
+            }
         }
         break;
 
@@ -378,6 +473,8 @@ static void dispatch_derp_frame(microlink_t *ml, uint8_t frame_type,
             ESP_LOGI(TAG, "DERP PeerGone: %02x%02x%02x%02x (len=%d)",
                      payload[0], payload[1], payload[2], payload[3],
                      (int)payload_len);
+            /* The peer left this relay: the next send picks again. */
+            route_clear(ml, payload, idx);
         }
         break;
 
@@ -395,13 +492,13 @@ static void dispatch_derp_frame(microlink_t *ml, uint8_t frame_type,
  * Uses mbedtls recv_timeout (100ms) so ssl_read never blocks indefinitely.
  * Returns: 1 = frame read and dispatched, 0 = timeout (no data), <0 = error
  */
-static int poll_derp_read(microlink_t *ml) {
-    if (!ml->derp.connected || ml->derp.sockfd < 0) return -1;
+static int poll_derp_read(microlink_t *ml, ml_derp_conn_t *c, int idx) {
+    if (!c->connected || c->sockfd < 0) return -1;
 
     /* Read 5-byte frame header.
      * SO_RCVTIMEO=100ms ensures read() returns within 100ms if no data. */
     uint8_t header[5];
-    int n = mbedtls_ssl_read(&ml->derp.ssl, header, 5);
+    int n = mbedtls_ssl_read(&c->ssl, header, 5);
     if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE ||
         n == MBEDTLS_ERR_SSL_TIMEOUT) {
         return 0;  /* No data available / timeout */
@@ -423,7 +520,7 @@ static int poll_derp_read(microlink_t *ml) {
     size_t payload_len = 0;
 
     if (len == 0) {
-        dispatch_derp_frame(ml, frame_type, src_key, NULL, 0);
+        dispatch_derp_frame(ml, idx, frame_type, src_key, NULL, 0);
         return 1;
     }
 
@@ -447,7 +544,7 @@ static int poll_derp_read(microlink_t *ml) {
             free(buf);
             return -1;
         }
-        n = mbedtls_ssl_read(&ml->derp.ssl, buf + total_read, len - total_read);
+        n = mbedtls_ssl_read(&c->ssl, buf + total_read, len - total_read);
         if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE ||
             n == MBEDTLS_ERR_SSL_TIMEOUT) {
             vTaskDelay(pdMS_TO_TICKS(5));
@@ -476,7 +573,7 @@ static int poll_derp_read(microlink_t *ml) {
         payload_len = len;
     }
 
-    dispatch_derp_frame(ml, frame_type, src_key, payload, payload_len);
+    dispatch_derp_frame(ml, idx, frame_type, src_key, payload, payload_len);
     return 1;
 }
 
@@ -536,6 +633,88 @@ esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
 /* ============================================================================
  * Unified DERP I/O Task
  * ========================================================================== */
+
+static esp_err_t derp_conn_open(microlink_t *ml, ml_derp_conn_t *c, uint16_t region_id, bool is_home);
+
+#define DERP_EXTRA_IDLE_MS   60000   /* close an extra connection unused this long */
+#define DERP_EXTRA_BUSY_MS   15000   /* a slot used this recently is not taken for another region */
+#define DERP_EXTRA_RETRY_MS  60000   /* after a failed open, use home for this long */
+
+/* Close extra connection idx (I/O task, or destroy once the tasks are gone).
+ * Same teardown order as home: mark it down, wait for the reader to leave the
+ * ssl context, then free. */
+static void derp_extra_close(microlink_t *ml, int idx, const char *why) {
+    ml_derp_conn_t *c = derp_conn_at(ml, idx);
+    c->connected = false;
+    if (c->sockfd < 0) return;
+    for (int i = 0; i < 20 && !c->rx_parked && ml->derp_rx_task; i++)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    mbedtls_ssl_close_notify(&c->ssl);
+    mbedtls_ssl_free(&c->ssl);
+    mbedtls_ssl_config_free(&c->ssl_conf);
+    ml_close_sock(c->sockfd);
+    c->sockfd = -1;
+    route_clear(ml, NULL, idx);
+    ESP_LOGI(TAG, "DERP extra: region %u closed (%s), %lu packets sent, %lu received",
+             c->region_id, why, (unsigned long)c->pkts_tx, (unsigned long)c->pkts_rx);
+}
+
+/* Connection a SendPacket to dest goes out on (I/O task only, home connected).
+ * Mirrors magicsock derpWriteChanOfAddr: where the peer was last heard from,
+ * else the peer's home region, else home. */
+static int derp_pick_conn(microlink_t *ml, const uint8_t *dest) {
+    int r = route_get(ml, dest);
+    if (r >= 0 && derp_conn_at(ml, r)->connected) return r;
+
+    /* Without PSRAM there is no room for another TLS connection: measured on
+     * an ESP32-C3, one costs about 23 KB of a 49 KB free heap and a second
+     * fails to allocate. Those boards keep the single home connection. */
+    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) return 0;
+
+    uint16_t region = peer_home_region(ml, dest);
+    if (region == 0 || region == ml->derp_home_region) return 0;
+
+    uint64_t now = ml_get_time_ms();
+    for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+        if (ml->derp_extra[i].connected && ml->derp_extra[i].region_id == region) return i + 1;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (ml->derp_extra_retry[i].region == region && ml->derp_extra_retry[i].until_ms > now) return 0;
+    }
+
+    /* A free slot, else the least recently used one. */
+    int slot = 0;
+    for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+        if (ml->derp_extra[i].sockfd < 0) { slot = i; break; }
+        if (ml->derp_extra[i].last_used_ms < ml->derp_extra[slot].last_used_ms) slot = i;
+    }
+    /* Both slots busy with other regions: a third region does not take one
+     * that is in use, each switch would cost a TLS handshake. Home it is. */
+    if (ml->derp_extra[slot].sockfd >= 0 &&
+        now - ml->derp_extra[slot].last_used_ms < DERP_EXTRA_BUSY_MS) return 0;
+    if (ml->derp_extra[slot].sockfd >= 0) derp_extra_close(ml, slot + 1, "replaced");
+
+    ml_derp_conn_t *c = &ml->derp_extra[slot];
+    c->region_id = region;
+    if (derp_conn_open(ml, c, region, false) == ESP_OK) {
+        c->last_used_ms = ml_get_time_ms();
+        c->pkts_tx = c->pkts_rx = 0;
+        ESP_LOGI(TAG, "DERP extra: region %u for peer %02x%02x..", region, dest[0], dest[1]);
+        return slot + 1;
+    }
+
+    /* Remember the failure in the entry for this region, else the oldest. */
+    int e = 0;
+    for (int i = 0; i < 4; i++) {
+        if (ml->derp_extra_retry[i].region == region) { e = i; break; }
+        if (ml->derp_extra_retry[i].until_ms < ml->derp_extra_retry[e].until_ms) e = i;
+    }
+    ml->derp_extra_retry[e].region = region;
+    ml->derp_extra_retry[e].until_ms = ml_get_time_ms() + DERP_EXTRA_RETRY_MS;
+    ESP_LOGW(TAG, "DERP extra: region %u open failed for peer %02x%02x.., using home for %d s",
+             region, dest[0], dest[1], DERP_EXTRA_RETRY_MS / 1000);
+    return 0;
+}
 
 /* RX frame counter: incremented by the reader task (ml_derp_rx_task), read by
  * the writer task's heartbeat/status logs. File-scope so both tasks see it. */
@@ -696,6 +875,19 @@ void ml_derp_tx_task(void *arg) {
             continue;
         }
 
+        /* Extra connections: free one the reader marked down after a read
+         * error, close one nobody used for a while. */
+        for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+            ml_derp_conn_t *x = &ml->derp_extra[i];
+            if (x->sockfd < 0) continue;
+            if (!x->connected) {
+                derp_extra_close(ml, i + 1, "read error");
+            } else if (loop_start > x->last_used_ms &&
+                       loop_start - x->last_used_ms > DERP_EXTRA_IDLE_MS) {
+                derp_extra_close(ml, i + 1, "idle");
+            }
+        }
+
         /* ---- Phase 1: Drain TX queue (writer's only I/O work now) ----
          * Batch raised 8->32 (2026-05-27) so a single loop can clear a burst
          * instead of dribbling 8 packets per RX-timeout window. The writer no
@@ -718,15 +910,35 @@ void ml_derp_tx_task(void *arg) {
                     free(item.data);
                     continue;
                 }
+                int ci = (item.frame_type == DERP_FRAME_SEND_PACKET)
+                             ? derp_pick_conn(ml, item.dest_pubkey)
+                             : (item.conn_idx <= ML_DERP_EXTRA_CONNS ? item.conn_idx : 0);
+                ml_derp_conn_t *c = derp_conn_at(ml, ci);
+                if (!c->connected) {
+                    free(item.data);
+                    continue;
+                }
                 int ret;
                 if (item.frame_type == DERP_FRAME_SEND_PACKET) {
                     ESP_LOGD(TAG, "DERP TX: SendPacket %d bytes, dest=%02x%02x%02x%02x, hdr=%02x",
                              (int)item.len, item.dest_pubkey[0], item.dest_pubkey[1],
                              item.dest_pubkey[2], item.dest_pubkey[3],
                              item.data[0]);
-                    ret = derp_send_packet(ml, item.dest_pubkey, item.data, item.len);
+                    ret = derp_send_packet(c, item.dest_pubkey, item.data, item.len);
                 } else {
-                    ret = derp_write_frame(ml, item.frame_type, item.data, item.len);
+                    ret = derp_write_frame(c, item.frame_type, item.data, item.len);
+                }
+                if (ci > 0) {
+                    /* An extra connection failing costs only that relay. */
+                    if (ret < 0) {
+                        derp_extra_close(ml, ci, "write error");
+                    } else {
+                        c->last_used_ms = ml_get_time_ms();
+                        if (item.frame_type == DERP_FRAME_SEND_PACKET) c->pkts_tx++;
+                        frames_tx++;
+                    }
+                    free(item.data);
+                    continue;
                 }
                 if (ret < 0) {
                     ESP_LOGW(TAG, "DERP write failed");
@@ -768,7 +980,7 @@ void ml_derp_rx_task(void *arg) {
         bool got = false;
         for (int burst = 0; burst < 32; burst++) {
             if (!ml->derp.connected) break;   /* re-check before each read, closes the race */
-            int ret = poll_derp_read(ml);
+            int ret = poll_derp_read(ml, &ml->derp, 0);
             if (ret > 0) {
                 s_derp_frames_rx++;
                 ml->derp.last_recv_ms = ml_get_time_ms();
@@ -781,6 +993,36 @@ void ml_derp_rx_task(void *arg) {
                 xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
                 break;
             }
+        }
+        /* Extra connections: read only when data is waiting, so an idle one
+         * costs no read. rx_parked goes false before the connected check (the
+         * home protocol), true again when we are out of its ssl context. A
+         * read error only marks it down; the I/O task frees it. */
+        for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+            ml_derp_conn_t *x = &ml->derp_extra[i];
+            x->rx_parked = false;
+            for (int burst = 0; burst < 32 && x->connected && x->sockfd >= 0; burst++) {
+                if (mbedtls_ssl_get_bytes_avail(&x->ssl) == 0) {
+                    fd_set rd;
+                    FD_ZERO(&rd);
+                    FD_SET(x->sockfd, &rd);
+                    struct timeval tv0 = { 0, 0 };
+                    if (ml_select_fds(x->sockfd + 1, &rd, NULL, NULL, &tv0) <= 0) break;
+                }
+                int ret = poll_derp_read(ml, x, i + 1);
+                if (ret > 0) {
+                    s_derp_frames_rx++;
+                    x->last_recv_ms = ml_get_time_ms();
+                    got = true;
+                } else if (ret == 0) {
+                    break;
+                } else {
+                    ESP_LOGW(TAG, "DERP extra: region %u read error %d", x->region_id, ret);
+                    x->connected = false;
+                    break;
+                }
+            }
+            x->rx_parked = true;
         }
         if (!got) vTaskDelay(pdMS_TO_TICKS(10));   /* idle: don't hot-spin (O_NONBLOCK) */
     }
@@ -804,6 +1046,14 @@ void ml_derp_free_saved_session(microlink_t *ml) {
 }
 
 esp_err_t ml_derp_connect(microlink_t *ml) {
+    return derp_conn_open(ml, &ml->derp, ml->derp_home_region, true);
+}
+
+/* Open connection c to region_id. Home (is_home) may fall back to another
+ * region and makes it home, resumes the saved TLS session and reports itself
+ * as preferred. An extra connection only dials region_id and leaves the home
+ * region, netinfo and ML_EVT_DERP_CONNECTED alone. */
+static esp_err_t derp_conn_open(microlink_t *ml, ml_derp_conn_t *c, uint16_t region_id, bool is_home) {
     /* Determine DERP host/port from DERPMap with node failover.
      * Always start from node 0 (the first/preferred node in the DERPMap).
      * Only rotate to a different node after a SUCCESSFUL connection drops,
@@ -812,9 +1062,9 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     int derp_port = ML_DERP_PORT;
     bool region_in_map = false;
 
-    if (ml->derp_region_count > 0 && ml->derp_home_region > 0) {
+    if (ml->derp_region_count > 0 && region_id > 0) {
         for (int i = 0; i < ml->derp_region_count; i++) {
-            if (ml->derp_regions[i].region_id == ml->derp_home_region) {
+            if (ml->derp_regions[i].region_id == region_id) {
                 /* Always use the first non-stun-only node (preferred node).
                  * This ensures we connect to the same node as most peers. */
                 for (int attempt = 0; attempt < ml->derp_regions[i].node_count; attempt++) {
@@ -841,6 +1091,11 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
      * (peers on such tailnets live in that region too). A region the control
      * plane marks Avoid ("not as a home region") is taken only when the map
      * has no other usable one: pass 0 skips them, pass 1 does not. */
+    if (!is_home && !region_in_map) {
+        /* The peer's region is not in our map: nothing to dial. */
+        ESP_LOGW(TAG, "DERP extra: region %u not in DERPMap", region_id);
+        return ESP_FAIL;
+    }
     for (int pass = 0; pass < 2 && !region_in_map && ml->derp_region_count > 0; pass++) {
         for (int i = 0; i < ml->derp_region_count && !region_in_map; i++) {
             if (pass == 0 && ml->derp_regions[i].avoid) continue;
@@ -878,7 +1133,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     int64_t t_derp_start = esp_timer_get_time();
 
     ESP_LOGI(TAG, "Connecting to DERP %s:%d (region %d)",
-             derp_host, derp_port, ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION);
+             derp_host, derp_port, !is_home ? region_id : ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION);
 
     /* DNS resolve — accept IPv4 or IPv6 (carrier may be IPv6-only) */
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
@@ -929,13 +1184,13 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
      * handshake (LoadProhibited after repeated DNS failures behind a captive
      * portal - cplewes/microlink fork). The free functions are safe on
      * zeroed or already-freed structs. */
-    mbedtls_ssl_free(&ml->derp.ssl);
-    mbedtls_ssl_config_free(&ml->derp.ssl_conf);
+    mbedtls_ssl_free(&c->ssl);
+    mbedtls_ssl_config_free(&c->ssl_conf);
 
-    mbedtls_ssl_init(&ml->derp.ssl);
-    mbedtls_ssl_config_init(&ml->derp.ssl_conf);
+    mbedtls_ssl_init(&c->ssl);
+    mbedtls_ssl_config_init(&c->ssl_conf);
 
-    mbedtls_ssl_config_defaults(&ml->derp.ssl_conf,
+    mbedtls_ssl_config_defaults(&c->ssl_conf,
                                  MBEDTLS_SSL_IS_CLIENT,
                                  MBEDTLS_SSL_TRANSPORT_STREAM,
                                  MBEDTLS_SSL_PRESET_DEFAULT);
@@ -943,29 +1198,29 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
      * the application turned it off (self-hosted relay with a private CA).
      * The hostname for the check is set below (SNI). */
     if (ml->config.derp_tls_verify) {
-        mbedtls_ssl_conf_authmode(&ml->derp.ssl_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-        esp_crt_bundle_attach(&ml->derp.ssl_conf);
+        mbedtls_ssl_conf_authmode(&c->ssl_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+        esp_crt_bundle_attach(&c->ssl_conf);
     } else {
-        mbedtls_ssl_conf_authmode(&ml->derp.ssl_conf, MBEDTLS_SSL_VERIFY_NONE);
+        mbedtls_ssl_conf_authmode(&c->ssl_conf, MBEDTLS_SSL_VERIFY_NONE);
     }
 #if MBEDTLS_VERSION_NUMBER < 0x04000000
-    mbedtls_ssl_conf_rng(&ml->derp.ssl_conf, ml_derp_tls_rng, NULL);
+    mbedtls_ssl_conf_rng(&c->ssl_conf, ml_derp_tls_rng, NULL);
 #endif
-    mbedtls_ssl_conf_read_timeout(&ml->derp.ssl_conf, DERP_CONNECT_TIMEOUT_MS);
+    mbedtls_ssl_conf_read_timeout(&c->ssl_conf, DERP_CONNECT_TIMEOUT_MS);
 
-    if (mbedtls_ssl_setup(&ml->derp.ssl, &ml->derp.ssl_conf) != 0) {
+    if (mbedtls_ssl_setup(&c->ssl, &c->ssl_conf) != 0) {
         /* Typically alloc failure — without this check the handshake below
          * dies with SSL_BAD_INPUT_DATA and the real cause stays hidden. */
         ESP_LOGE(TAG, "mbedtls_ssl_setup failed (out of memory?)");
         goto fail_tls;
     }
-    mbedtls_ssl_set_hostname(&ml->derp.ssl, derp_host);
+    mbedtls_ssl_set_hostname(&c->ssl, derp_host);
     /* Store socket fd BEFORE setting bio.
      * Use custom BIO callbacks that route through ml_read_sock/ml_write_sock,
      * which transparently support both lwIP and AT socket backends.
      * Timeout is handled via SO_RCVTIMEO. */
-    ml->derp.sockfd = sock;
-    mbedtls_ssl_set_bio(&ml->derp.ssl, &ml->derp.sockfd,
+    c->sockfd = sock;
+    mbedtls_ssl_set_bio(&c->ssl, &c->sockfd,
                          ml_derp_bio_send, NULL, ml_derp_bio_recv_timeout);
 
     /* Resume the TLS session saved by the previous successful connect, if
@@ -973,8 +1228,8 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
      * chain, which is most of the time a DERP reconnect spends (cplewes/
      * microlink fork). Best effort: on any failure it is a full handshake. */
     bool resume_tried = false;
-    if (ml->derp.have_saved_session && strcmp(ml->derp.saved_session_name, derp_host) == 0) {
-        int sret = mbedtls_ssl_set_session(&ml->derp.ssl, &ml->derp.saved_session);
+    if (is_home && c->have_saved_session && strcmp(c->saved_session_name, derp_host) == 0) {
+        int sret = mbedtls_ssl_set_session(&c->ssl, &c->saved_session);
         if (sret == 0) {
             resume_tried = true;
             ESP_LOGI(TAG, "DERP TLS: resuming the saved session");
@@ -988,7 +1243,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     /* Seconds of ECDHE + certificate-chain verification on a single-core
      * chip: run it at loopTask's priority so loopTask is not starved. */
     UBaseType_t tls_prio = ml_cpu_heavy_begin();
-    while ((ret = mbedtls_ssl_handshake(&ml->derp.ssl)) != 0) {
+    while ((ret = mbedtls_ssl_handshake(&c->ssl)) != 0) {
         if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
             continue;
         }
@@ -997,7 +1252,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
         mbedtls_strerror(ret, err_buf, sizeof(err_buf));
         ESP_LOGE(TAG, "TLS handshake failed: %s", err_buf);
         if (ret == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
-            uint32_t flags = mbedtls_ssl_get_verify_result(&ml->derp.ssl);
+            uint32_t flags = mbedtls_ssl_get_verify_result(&c->ssl);
             char vbuf[256];
             if (mbedtls_x509_crt_verify_info(vbuf, sizeof(vbuf), "", flags) > 0) {
                 ESP_LOGE(TAG, "DERP %s certificate not trusted: %s", derp_host, vbuf);
@@ -1016,13 +1271,15 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     /* Save the negotiated session for the next connect. get_session deep-
      * copies the ticket, so drop the previous copy first. Done right after
      * the handshake: with TLS 1.2 the ticket is part of the handshake. */
-    ml_derp_free_saved_session(ml);
-    mbedtls_ssl_session_init(&ml->derp.saved_session);
-    if (mbedtls_ssl_get_session(&ml->derp.ssl, &ml->derp.saved_session) == 0) {
-        ml->derp.have_saved_session = true;
-        strlcpy(ml->derp.saved_session_name, derp_host, sizeof(ml->derp.saved_session_name));
-    } else {
-        mbedtls_ssl_session_free(&ml->derp.saved_session);
+    if (is_home) {
+        ml_derp_free_saved_session(ml);
+        mbedtls_ssl_session_init(&c->saved_session);
+        if (mbedtls_ssl_get_session(&c->ssl, &c->saved_session) == 0) {
+            c->have_saved_session = true;
+            strlcpy(c->saved_session_name, derp_host, sizeof(c->saved_session_name));
+        } else {
+            mbedtls_ssl_session_free(&c->saved_session);
+        }
     }
 
     /* HTTP Upgrade: GET /derp with Upgrade: DERP header */
@@ -1035,7 +1292,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
              "\r\n",
              derp_host);
 
-    ret = mbedtls_ssl_write(&ml->derp.ssl, (const uint8_t *)upgrade_req, strlen(upgrade_req));
+    ret = mbedtls_ssl_write(&c->ssl, (const uint8_t *)upgrade_req, strlen(upgrade_req));
     if (ret < 0) {
         ESP_LOGE(TAG, "Failed to send HTTP upgrade");
         goto fail_tls;
@@ -1055,7 +1312,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
                 goto fail_tls;
             }
 
-            ret = mbedtls_ssl_read(&ml->derp.ssl, resp_buf + resp_len, 1);
+            ret = mbedtls_ssl_read(&c->ssl, resp_buf + resp_len, 1);
             if (ret < 0) {
                 if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
                     ret == MBEDTLS_ERR_SSL_TIMEOUT) {
@@ -1118,7 +1375,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     /* Step 1: Read ServerKey frame header using reliable read helper */
     uint8_t frame_type;
     uint32_t frame_len;
-    esp_err_t err = derp_recv_frame_header(ml, &frame_type, &frame_len, DERP_CONNECT_TIMEOUT_MS);
+    esp_err_t err = derp_recv_frame_header(c, &frame_type, &frame_len, DERP_CONNECT_TIMEOUT_MS);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to read ServerKey frame header (err=%d)", err);
         goto fail_tls;
@@ -1133,7 +1390,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     /* Read and verify 8-byte magic */
     uint8_t magic[8];
     static const uint8_t DERP_MAGIC[8] = {0x44, 0x45, 0x52, 0x50, 0xf0, 0x9f, 0x94, 0x91};
-    if (derp_tls_read_all(ml, magic, 8, DERP_CONNECT_TIMEOUT_MS) < 0) {
+    if (derp_tls_read_all(c, magic, 8, DERP_CONNECT_TIMEOUT_MS) < 0) {
         ESP_LOGE(TAG, "Failed to read ServerKey magic");
         goto fail_tls;
     }
@@ -1148,7 +1405,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
 
     /* Read 32-byte server public key */
     uint8_t derp_server_key[32];
-    if (derp_tls_read_all(ml, derp_server_key, 32, DERP_CONNECT_TIMEOUT_MS) < 0) {
+    if (derp_tls_read_all(c, derp_server_key, 32, DERP_CONNECT_TIMEOUT_MS) < 0) {
         ESP_LOGE(TAG, "Failed to read server key");
         goto fail_tls;
     }
@@ -1163,7 +1420,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
         size_t remaining = frame_len - 40;
         while (remaining > 0) {
             size_t chunk = remaining > sizeof(skip_buf) ? sizeof(skip_buf) : remaining;
-            if (derp_tls_read_all(ml, skip_buf, chunk, DERP_CONNECT_TIMEOUT_MS) < 0) break;
+            if (derp_tls_read_all(c, skip_buf, chunk, DERP_CONNECT_TIMEOUT_MS) < 0) break;
             remaining -= chunk;
         }
     }
@@ -1216,7 +1473,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
                  ml->wg_public_key[6], ml->wg_public_key[7]);
 
         /* Send ClientInfo frame */
-        if (derp_write_frame(ml, DERP_FRAME_CLIENT_INFO, ci_payload, ci_payload_len) < 0) {
+        if (derp_write_frame(c, DERP_FRAME_CLIENT_INFO, ci_payload, ci_payload_len) < 0) {
             ESP_LOGE(TAG, "Failed to send ClientInfo");
             free(ci_payload);
             goto fail_tls;
@@ -1230,12 +1487,12 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     {
         uint8_t si_type;
         uint32_t si_len;
-        err = derp_recv_frame_header(ml, &si_type, &si_len, DERP_CONNECT_TIMEOUT_MS);
+        err = derp_recv_frame_header(c, &si_type, &si_len, DERP_CONNECT_TIMEOUT_MS);
         if (err == ESP_OK && si_type == DERP_FRAME_SERVER_INFO && si_len > 0) {
             /* Read and discard ServerInfo payload */
             uint8_t *si_buf = malloc(si_len);
             if (si_buf) {
-                derp_tls_read_all(ml, si_buf, si_len, DERP_CONNECT_TIMEOUT_MS);
+                derp_tls_read_all(c, si_buf, si_len, DERP_CONNECT_TIMEOUT_MS);
                 free(si_buf);
             }
             ESP_LOGI(TAG, "ServerInfo received (discarded)");
@@ -1244,10 +1501,11 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
         }
     }
 
-    /* Send NotePreferred (type 0x07): this is our preferred DERP */
+    /* Send NotePreferred (type 0x07): only home is our preferred DERP
+     * (magicsock: NotePreferred(regionID == myDerp)). */
     {
-        uint8_t preferred = 0x01;
-        derp_write_frame(ml, DERP_FRAME_NOTE_PREFERRED, &preferred, 1);
+        uint8_t preferred = is_home ? 0x01 : 0x00;
+        derp_write_frame(c, DERP_FRAME_NOTE_PREFERRED, &preferred, 1);
     }
 
     /* Switch socket to short timeout for data phase.
@@ -1260,13 +1518,13 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
      * concurrent read/write goroutines; this is the single-task approximation). */
     {
         struct timeval tv = { .tv_sec = 0, .tv_usec = 20000 };  /* 20ms */
-        ml_setsockopt(ml->derp.sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        mbedtls_ssl_conf_read_timeout(&ml->derp.ssl_conf, 20);
+        ml_setsockopt(c->sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        mbedtls_ssl_conf_read_timeout(&c->ssl_conf, 20);
     }
 
-    ml->derp.connected = true;
-    ml->derp.last_recv_ms = ml_get_time_ms();
-    xEventGroupSetBits(ml->events, ML_EVT_DERP_CONNECTED);
+    c->connected = true;
+    c->last_recv_ms = ml_get_time_ms();
+    if (is_home) xEventGroupSetBits(ml->events, ML_EVT_DERP_CONNECTED);
 
     int64_t t_derp_done = esp_timer_get_time();
     ESP_LOGI(TAG, "[TIMING] DERP total: %lld ms (DNS=%lld, TCP=%lld, TLS=%lld, proto=%lld)",
@@ -1284,10 +1542,10 @@ fail_tls:
      * mbedtls_ssl_setup) — enough failed retries exhausted the heap and
      * every later handshake died instantly with SSL_BAD_INPUT_DATA, which
      * would have defeated the endless-retry recovery entirely. */
-    mbedtls_ssl_free(&ml->derp.ssl);
-    mbedtls_ssl_config_free(&ml->derp.ssl_conf);
+    mbedtls_ssl_free(&c->ssl);
+    mbedtls_ssl_config_free(&c->ssl_conf);
     ml_close_sock(sock);
-    ml->derp.sockfd = -1;
+    c->sockfd = -1;
     return ESP_FAIL;
 }
 
@@ -1302,6 +1560,13 @@ void ml_derp_disconnect(microlink_t *ml) {
         ml_close_sock(ml->derp.sockfd);
         ml->derp.sockfd = -1;
     }
+
+    /* Extra connections go with home: routes and peer regions are rebuilt
+     * from what arrives on the new connection. */
+    for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+        if (ml->derp_extra[i].sockfd >= 0) derp_extra_close(ml, i + 1, "home disconnect");
+    }
+    route_clear(ml, NULL, -1);
 
     /* Drain TX queue */
     ml_derp_tx_item_t item;
