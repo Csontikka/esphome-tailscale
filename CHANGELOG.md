@@ -10,6 +10,8 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ## [Unreleased]
 
+## [0.5.52] — 2026-12-25
+
 ### Fixed
 
 - **Connections the device starts itself now reach peers whose home relay is in another region (boards with PSRAM).** A DERP relay region only forwards to clients connected to it, and the device kept a single relay connection, to its own home region. A packet for a peer homed elsewhere was dropped unless that peer had already connected to our region, so a connection started from the device (a client on the device opening a connection to a tailnet address, or the first probe towards a peer) could stay dead until the other side sent something first. Like the reference client, the device now sends to the relay the peer was last heard from, else over an extra relay connection to the peer's home region, opened on demand: at most two, each closed after 60 s without use and not opened for a peer the tailnet reports offline. An open one takes about 11 KB of internal RAM (measured on an ESP32-S3). The home relay and the region the device reports are unchanged. While an extra connection is being opened, relay traffic waits for it: about 3 s measured on an ESP32-S3, at most 4 s per step, and a region that could not be reached is not tried again for a minute. A connection that is in use but hears nothing from its relay for 90 s is closed and the peer goes back to the home relay. Taken from our microlink fork.
